@@ -179,3 +179,22 @@ cython_debug/
 #  refer to https://docs.cursor.com/context/ignore-files
 .cursorignore
 .cursorindexingignore
+
+# Файлы с токенами и секретными настройками
+.env.*
+!.env.example
+
+# Локальные настройки редакторов
+.idea/
+.vscode/
+
+# Служебные файлы системы
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Временные файлы
+*.tmp
+*.bak
+*.swp
+*~
