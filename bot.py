@@ -13,10 +13,12 @@ from telegram import InlineKeyboardButton as Button, InlineKeyboardMarkup as Mar
 from telegram.ext import Application, CommandHandler, CallbackQueryHandler, MessageHandler, filters
 from telegram.error import TelegramError
 from core import Data, Journal, blocked
+from ai_search import AI
 
 ROOT = Path(__file__).resolve().parent
 load_dotenv(ROOT / '.env')
 DATA = Data(ROOT / 'data')
+AI_CLIENT = AI()
 JOURNAL = Journal(ROOT / 'runtime' / 'actions.jsonl')
 OPERATOR = int(os.getenv('OPERATOR_ID', '0'))
 PENDING = {}  # Chat IDs and question texts are held in memory only.
@@ -279,6 +281,28 @@ async def callback(update, context):
             await template(context, chat, 54 if item['source'] == 'operator' else 32, Markup(rows))
 
 
+async def ai_or_operator(context, chat, question):
+    if os.getenv('GIGACHAT_CREDENTIALS'):
+        await send(context, chat, DATA.text(55))
+        try:
+            prompt = DATA.text(57) + '\n' + DATA.text(60)
+            if question.startswith('Информация о программе: '):
+                prompt += '\n' + DATA.text(59)
+            result = await AI_CLIENT.answer(question, DATA.records, prompt)
+        except Exception as exc:
+            # Never log requests, credentials, provider response bodies or user text.
+            JOURNAL.record('ai_error_' + type(exc).__name__)
+            result = None
+        if result:
+            text, sources = result
+            await answer(context, chat, question,
+                         DATA.text(56, answer=text, sources='\n'.join(sources)), 'bot')
+            count('web_answers')
+            return True
+        await send(context, chat, DATA.text(58))
+    return await handoff(context, chat, question)
+
+
 async def message(update, context):
     if update.effective_chat.type != 'private':
         return
@@ -296,7 +320,9 @@ async def message(update, context):
         return
     count('appeals')
     if mode in ('points', 'program'):
-        found = DATA.program_answer(text, mode)
+        # With AI enabled, always retrieve a full program description, even if
+        # an older operator answer contains only a fragment of information.
+        found = None if mode == 'program' and os.getenv('GIGACHAT_CREDENTIALS') else DATA.program_answer(text, mode)
         prefix = 'Проходные баллы по программе: ' if mode == 'points' else 'Информация о программе: '
         question = prefix + text
         if found:
@@ -304,9 +330,8 @@ async def message(update, context):
             await answer(context, chat, question, found, 'bot')
             count('knowledge_answers')
         else:
-            # Until AI/site search is connected, unresolved programs go to the operator.
             # Keep the input mode on delivery failure so the user can retry.
-            if await handoff(context, chat, question):
+            if await ai_or_operator(context, chat, question):
                 context.user_data['mode'] = 'question'
         return
     context.user_data['mode'] = 'question'
@@ -320,7 +345,7 @@ async def message(update, context):
         await answer(context, chat, text, found, 'bot')
         count('knowledge_answers')
     else:
-        await handoff(context, chat, text)
+        await ai_or_operator(context, chat, text)
 
 
 async def init(app):

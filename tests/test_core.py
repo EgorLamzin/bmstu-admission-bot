@@ -17,6 +17,11 @@ class CoreTests(unittest.TestCase):
         self.assertIsNone(data.exact_answer('Каков смысл жизни?'))
         self.assertIsNone(data.exact_answer('Какие документы нужны?'))
 
+    def test_program_description_is_not_replaced_by_scores(self):
+        data = Data(Path(__file__).resolve().parents[1] / 'data')
+        self.assertIsNone(data.program_answer('Бизнес-информатика', 'program'))
+        self.assertIn('ИБМ6', data.program_answer('Бизнес-информатика', 'points'))
+
     def test_tampering_is_detected(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'actions.jsonl'

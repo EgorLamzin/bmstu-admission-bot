@@ -14,7 +14,8 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.directory = tempfile.TemporaryDirectory()
         root = Path(self.directory.name)
         shutil.copytree(bot.ROOT / 'data', root / 'data')
-        self.patches = [patch.object(bot, 'STATS', {}),
+        self.patches = [patch.dict(bot.os.environ, {'GIGACHAT_CREDENTIALS': ''}),
+                        patch.object(bot, 'STATS', {}),
                         patch.object(bot, 'DATA', Data(root / 'data')),
                         patch.object(bot, 'STATS_PATH', root / 'stats.json'),
                         patch.object(bot, 'JOURNAL', Journal(root / 'actions.jsonl')),
@@ -224,3 +225,27 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         await bot.message(self.update('Ошибка в меню'), self.context)
         self.assertEqual(bot.STATS['complaints'], 1)
         self.assertFalse(bot.PENDING)
+
+    async def test_ai_answer_counts_as_web_and_has_sources(self):
+        with patch.dict(bot.os.environ, {'GIGACHAT_CREDENTIALS':'test'}), patch.object(bot.AI_CLIENT, 'answer', new=AsyncMock(return_value=('Ответ с сайта', ['https://bmstu.ru/faculties-and-branches']))):
+            await bot.message(self.update('Новый вопрос?'), self.context)
+        self.assertEqual(bot.STATS['web_answers'], 1)
+        self.assertFalse(bot.PENDING)
+        self.assertIn('https://bmstu.ru', self.context.bot.send_message.call_args.args[1])
+
+    async def test_ai_failure_falls_back_to_operator(self):
+        with patch.dict(bot.os.environ, {'GIGACHAT_CREDENTIALS':'test'}), patch.object(bot.AI_CLIENT, 'answer', new=AsyncMock(side_effect=TimeoutError)):
+            await bot.message(self.update('Новый вопрос?'), self.context)
+        self.assertEqual(bot.STATS['operator_questions'], 1)
+        self.assertNotIn('web_answers', bot.STATS)
+
+    async def test_program_facts_do_not_stop_ai_description_search(self):
+        bot.DATA.learn('Информация о программе: Бизнес-информатика', 'Только проходной балл: 274')
+        self.context.user_data['mode'] = 'program'
+        with patch.dict(bot.os.environ, {'GIGACHAT_CREDENTIALS':'test'}), patch.object(bot.AI_CLIENT, 'answer', new=AsyncMock(return_value=('Описание программы', ['https://bmstu.ru/bachelor/majors/biznes']))) as ai:
+            await bot.message(self.update('Бизнес-информатика'), self.context)
+        ai.assert_awaited_once()
+        self.assertIn('educationalProgram', ai.call_args.args[2])
+        self.assertEqual(bot.STATS['web_answers'],1)
+        self.assertNotIn('knowledge_answers', bot.STATS)
+        self.assertIn('Описание программы', self.context.bot.send_message.call_args.args[1])

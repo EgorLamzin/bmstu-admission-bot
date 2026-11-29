@@ -104,6 +104,9 @@ class Data:
         learned = self.exact_answer(prefix + query)
         if learned:
             return learned
+        # Scattered facts and scores do not constitute a program description.
+        if mode == 'program':
+            return None
         lines = []
         for row in self.records:
             if 'проходн' not in normalized(row['Вопрос']):
@@ -114,24 +117,7 @@ class Data:
                     lines.append(line)
                 elif sep and query == normalized(re.sub(r'\([^)]*\)', '', title)):
                     lines.append(line)
-        if mode == 'points':
-            return '\n'.join(dict.fromkeys(lines)) or None
-        if not lines:
-            return None
-        names = {normalized(re.sub(r'\([^)]*\)', '', line.partition(':')[0])) for line in lines}
-        sections = []
-        for row in self.records:
-            question = normalized(row['Вопрос'])
-            if 'проходн' in question:
-                continue
-            if any(name in question for name in names):
-                # For a department-specific request keep only explicitly matching records.
-                departments = re.findall(r'ибм\s*\d+', query)
-                if departments and not all(d in question for d in departments):
-                    continue
-                sections.append(row['Вопрос'] + '\n' + row['Ответ'])
-        sections.append(self.text(50, points='\n'.join(dict.fromkeys(lines))))
-        return self.text(49, sections='\n\n'.join(sections))
+        return '\n'.join(dict.fromkeys(lines)) or None
 
 
 def digest(record):
