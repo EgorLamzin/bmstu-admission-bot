@@ -1,35 +1,38 @@
 import tempfile
+import shutil
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, patch
 from telegram.error import Forbidden
 import bot
-from core import Journal
+from core import Journal, Data
 
 
 class BotTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         root = Path(self.directory.name)
+        shutil.copytree(bot.ROOT / 'data', root / 'data')
         self.patches = [patch.object(bot, 'STATS', {}),
+                        patch.object(bot, 'DATA', Data(root / 'data')),
                         patch.object(bot, 'STATS_PATH', root / 'stats.json'),
                         patch.object(bot, 'JOURNAL', Journal(root / 'actions.jsonl')),
                         patch.object(bot, 'PENDING', {}), patch.object(bot, 'ANSWERS', {}),
                         patch.object(bot, 'OPERATOR', 456)]
         for p in self.patches:
             p.start()
-        self.context = NS(bot=NS(send_message=AsyncMock()), user_data={})
+        self.context = NS(bot=NS(send_message=AsyncMock(return_value=NS(message_id=701))), user_data={})
 
     def tearDown(self):
         for p in reversed(self.patches):
             p.stop()
         self.directory.cleanup()
 
-    def update(self, text='', user=123, action=None):
+    def update(self, text='', user=123, action=None, reply_to=None):
         return NS(effective_chat=NS(id=user, type='private'), effective_user=NS(id=user),
-                  message=NS(text=text, reply_text=AsyncMock()),
-                  callback_query=NS(data=action, answer=AsyncMock()))
+                  message=NS(text=text, reply_text=AsyncMock(), reply_to_message=NS(message_id=reply_to) if reply_to else None),
+                  callback_query=NS(data=action, answer=AsyncMock(), edit_message_reply_markup=AsyncMock()))
 
     async def test_exact_csv_answer(self):
         row = bot.DATA.records[0]
@@ -76,3 +79,148 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.context.bot.send_message.call_count, 3)
         for call in self.context.bot.send_message.call_args_list:
             self.assertLessEqual(len(call.args[1].encode('utf-16-le')) // 2, 3900)
+
+    async def test_operator_dislike_has_no_escalation_but_bot_dislike_does(self):
+        for source in ('operator', 'bot'):
+            await bot.answer(self.context, 123, 'Вопрос', 'Ответ', source)
+            key = list(bot.ANSWERS)[-1]
+            await bot.callback(self.update(action=f'down:{key}'), self.context)
+            call = self.context.bot.send_message.call_args
+            buttons = [b.callback_data for row in call.kwargs['reply_markup'].inline_keyboard for b in row]
+            self.assertEqual(f'escalate:{key}' in buttons, source == 'bot')
+            if source == 'operator':
+                self.assertNotIn('передайте', call.args[1])
+                self.assertEqual(bot.STATS['operator_down'], 1)
+                await bot.callback(self.update(action=f'escalate:{key}'), self.context)
+                self.assertFalse(bot.PENDING)
+
+    async def test_greeting_has_no_buttons_but_menu_does(self):
+        await bot.command(self.update('/start'), self.context)
+        calls = self.context.bot.send_message.call_args_list
+        self.assertIsNone(calls[0].kwargs['reply_markup'])
+        self.assertIsNotNone(calls[1].kwargs['reply_markup'])
+
+    async def test_both_ratings_remove_vote_buttons(self):
+        for kind in ('up', 'down'):
+            await bot.answer(self.context, 123, 'Вопрос', 'Ответ', 'bot')
+            key = list(bot.ANSWERS)[-1]
+            update = self.update(action=f'{kind}:{key}')
+            await bot.callback(update, self.context)
+            update.callback_query.edit_message_reply_markup.assert_awaited_once()
+            markup = update.callback_query.edit_message_reply_markup.call_args.kwargs['reply_markup']
+            self.assertEqual([b.text for row in markup.inline_keyboard for b in row], ['← Назад', 'Открыть меню'])
+
+    async def test_operator_success_is_silent_and_still_learns(self):
+        await bot.handoff(self.context, 123, 'Вопрос для тихого ответа?')
+        update = self.update('Проверенный ответ', user=456, reply_to=701)
+        self.context.bot.send_message.reset_mock()
+        await bot.message(update, self.context)
+        update.message.reply_text.assert_not_awaited()
+        self.assertTrue(all(call.args[0] == 123 for call in self.context.bot.send_message.call_args_list))
+        self.assertEqual(bot.DATA.exact_answer('Вопрос для тихого ответа?'), 'Проверенный ответ')
+
+    async def test_program_prompt_waits_then_unknown_goes_to_operator(self):
+        for mode in ('points', 'program'):
+            bot.PENDING.clear()
+            await bot.callback(self.update(action='ask:' + mode), self.context)
+            call = self.context.bot.send_message.call_args
+            self.assertTrue(call.args[1].endswith(':'))
+            self.assertIsNone(call.kwargs['reply_markup'])
+            self.assertFalse(bot.PENDING)
+            await bot.message(self.update('Неизвестная программа'), self.context)
+            self.assertEqual(self.context.user_data['mode'], 'question')
+            item = next(iter(bot.PENDING.values()))
+            prefix = 'Проходные баллы по программе: ' if mode == 'points' else 'Информация о программе: '
+            self.assertEqual(item['question'], prefix + 'Неизвестная программа')
+            self.assertFalse(item['complaint'])
+        self.assertEqual(bot.STATS['operator_questions'], 2)
+
+    async def test_unknown_program_delivery_failure_keeps_mode(self):
+        self.context.user_data['mode'] = 'program'
+        self.context.bot.send_message.side_effect = [Forbidden('blocked'), None]
+        await bot.message(self.update('38.03.05'), self.context)
+        self.assertEqual(self.context.user_data['mode'], 'program')
+        self.assertFalse(bot.PENDING)
+        self.assertNotIn('operator_questions', bot.STATS)
+
+    async def test_program_operator_answer_is_reused_from_csv(self):
+        self.context.user_data['mode'] = 'program'
+        await bot.message(self.update('38.03.05'), self.context)
+        await bot.message(self.update('Информация о бизнес-информатике', user=456, reply_to=701), self.context)
+        self.assertFalse(bot.PENDING)
+        self.context.user_data['mode'] = 'program'
+        await bot.message(self.update('38.03.05'), self.context)
+        self.assertEqual(bot.STATS['operator_questions'], 1)
+        self.assertEqual(bot.STATS['knowledge_answers'], 1)
+        self.assertEqual(self.context.bot.send_message.call_args.args[1], 'Информация о бизнес-информатике')
+
+    async def test_program_points_from_existing_csv(self):
+        self.context.user_data['mode'] = 'points'
+        await bot.message(self.update('Бизнес-информатика'), self.context)
+        text = self.context.bot.send_message.call_args.args[1]
+        self.assertIn('ИБМ6', text)
+        self.assertIn('ИБМ3', text)
+        self.assertNotIn('Инноватика', text)
+        self.assertEqual(bot.STATS['knowledge_answers'], 1)
+
+    async def test_native_reply_learns_and_survives_data_reload(self):
+        await bot.handoff(self.context, 123, 'Новый вопрос для базы?')
+        update = self.update('Ответ с запятой, кавычками "да"\nи новой строкой', user=456, reply_to=701)
+        await bot.message(update, self.context)
+        text = update.message.text
+        self.assertEqual(bot.DATA.exact_answer('Новый вопрос для базы?'), text)
+        self.assertEqual(Data(bot.DATA.root).exact_answer('Новый вопрос для базы?'), text)
+        self.assertFalse(bot.PENDING)
+        self.assertEqual(bot.STATS['operator_answers'], 1)
+        await bot.message(update, self.context)
+        self.assertEqual(bot.STATS['operator_answers'], 1)
+
+    async def test_foreign_reply_cannot_answer_ticket(self):
+        await bot.handoff(self.context, 123, 'Вопрос?')
+        await bot.reply(self.update('Поддельный ответ', user=999, reply_to=701), self.context)
+        self.assertEqual(len(bot.PENDING), 1)
+        self.assertIsNone(bot.DATA.exact_answer('Вопрос?'))
+
+    async def test_complaint_not_learned_and_not_counted_as_question(self):
+        self.context.user_data['mode'] = 'complaint'
+        await bot.message(self.update('Меню неудобно'), self.context)
+        await bot.message(self.update('Учтём', user=456, reply_to=701), self.context)
+        self.assertEqual(bot.STATS['complaints'], 1)
+        self.assertNotIn('operator_questions', bot.STATS)
+        self.assertNotIn('operator_answers', bot.STATS)
+        self.assertIsNone(bot.DATA.exact_answer('Меню неудобно'))
+
+    async def test_statistics_count_answers_not_service_messages(self):
+        await bot.command(self.update('/start'), self.context)
+        await bot.command(self.update('/start'), self.context)
+        self.assertEqual(len(bot.STATS['_visitors']), 1)
+        self.assertNotIn('appeals', bot.STATS)
+        self.assertNotIn('template_answers', bot.STATS)
+        await bot.callback(self.update(action='tpl:24'), self.context)
+        await bot.callback(self.update(action='menu'), self.context)
+        self.assertEqual(bot.STATS['appeals'], 1)
+        self.assertEqual(bot.STATS['template_answers'], 1)
+        report = bot.report()
+        for number in range(1, 13):
+            self.assertTrue(any(line.startswith(str(number) + '.') for line in report.splitlines()))
+        self.assertIn('5. Ответы, найденные ботом на сайте: 0', report)
+
+    async def test_save_failure_retry_does_not_deliver_twice(self):
+        await bot.handoff(self.context, 123, 'Новый вопрос?')
+        update = self.update('Ответ', user=456, reply_to=701)
+        with patch.object(bot.DATA, 'learn', side_effect=PermissionError):
+            await bot.message(update, self.context)
+        self.assertEqual(len(bot.PENDING), 1)
+        self.assertEqual(bot.STATS['operator_answers'], 1)
+        sent = self.context.bot.send_message.call_count
+        await bot.message(update, self.context)
+        self.assertFalse(bot.PENDING)
+        self.assertEqual(self.context.bot.send_message.call_count, sent)
+        self.assertEqual(bot.STATS['operator_answers'], 1)
+
+    async def test_failed_complaint_delivery_still_counts_received_complaint(self):
+        self.context.user_data['mode'] = 'complaint'
+        self.context.bot.send_message.side_effect = [Forbidden('blocked'), None]
+        await bot.message(self.update('Ошибка в меню'), self.context)
+        self.assertEqual(bot.STATS['complaints'], 1)
+        self.assertFalse(bot.PENDING)

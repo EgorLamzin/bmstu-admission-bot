@@ -2,6 +2,10 @@
 import json
 import os
 import secrets
+import hashlib
+import hmac
+import re
+from datetime import datetime, timezone
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -17,7 +21,7 @@ JOURNAL = Journal(ROOT / 'runtime' / 'actions.jsonl')
 OPERATOR = int(os.getenv('OPERATOR_ID', '0'))
 PENDING = {}  # Chat IDs and question texts are held in memory only.
 ANSWERS = {}
-STATS_PATH = ROOT / 'runtime' / 'stats.json'
+STATS_PATH = ROOT / 'runtime' / 'stats_v2.json'
 STATS = json.loads(STATS_PATH.read_text(encoding='utf-8')) if STATS_PATH.exists() else {}
 MENU = [
     ('Проходные баллы прошлых лет', 'ask:points'),
@@ -31,12 +35,43 @@ MENU = [
 ]
 
 
-def count(key):
-    STATS[key] = STATS.get(key, 0) + 1
+def save_stats():
+    STATS.setdefault('since', datetime.now(timezone.utc).isoformat())
     temp = STATS_PATH.with_suffix('.tmp')
     temp.write_text(json.dumps(STATS, ensure_ascii=False, indent=2), encoding='utf-8')
     temp.replace(STATS_PATH)
+
+
+def count(key):
+    STATS[key] = STATS.get(key, 0) + 1
+    save_stats()
     JOURNAL.record(key)
+
+
+def visit(user_id):
+    # Persistent pseudonyms allow counting repeat visitors without raw Telegram IDs.
+    salt = STATS.setdefault('_salt', secrets.token_hex(32))
+    key = hmac.new(salt.encode(), str(user_id).encode(), hashlib.sha256).hexdigest()
+    visitors = STATS.setdefault('_visitors', [])
+    if key not in visitors:
+        visitors.append(key)
+        save_stats()
+
+
+def report():
+    value = lambda key: STATS.get(key, 0)
+    def ratio(source):
+        good, bad = value(source + '_up'), value(source + '_down')
+        return f'{good / (good + bad):.1%}' if good + bad else DATA.text(51)
+    counters = {key: value(key) for key in (
+        'appeals', 'template_answers', 'knowledge_answers', 'web_answers',
+        'operator_questions', 'operator_answers', 'bot_up', 'bot_down',
+        'operator_up', 'operator_down', 'complaints')}
+    return DATA.text(53, since=STATS.get('since', DATA.text(52)),
+                     users=len(STATS.get('_visitors', [])),
+                     bot_ratio=ratio('bot'), operator_ratio=ratio('operator'),
+                     pending=value('operator_questions') - value('operator_answers'),
+                     **counters)
 
 
 def nav(back='menu'):
@@ -54,14 +89,21 @@ async def send(context, chat_id, text, keyboard=None):
         chunk += char
         length += size
     chunks.append(chunk)
+    sent = []
     for i, part in enumerate(chunks):
-        await context.bot.send_message(chat_id, part or '—',
-            reply_markup=keyboard if i == len(chunks) - 1 else None)
+        sent.append(await context.bot.send_message(chat_id, part or '—',
+            reply_markup=keyboard if i == len(chunks) - 1 else None))
+    return sent
 
 
-async def template(context, chat_id, number, keyboard=None):
-    await send(context, chat_id, DATA.templates[number], keyboard or Markup([nav()]))
-    count('template_messages')
+async def template(context, chat_id, number, keyboard=None, no_buttons=False):
+    text = DATA.templates[number]
+    if number in (2, 20):
+        text = text.rstrip().rstrip(':') + ':'
+    await send(context, chat_id, text, None if no_buttons else (keyboard or Markup([nav()])))
+    JOURNAL.record('template_' + str(number))
+    if number in {*range(3, 20), 23, 24}:
+        count('template_answers')
 
 
 async def menu(context, chat_id):
@@ -76,10 +118,12 @@ async def command(update, context):
     chat = update.effective_chat.id
     name = update.message.text.split()[0].split('@')[0]
     JOURNAL.record('command_' + name.lstrip('/'))
+    if name in ('/start', '/menu', '/complaint'):
+        visit(update.effective_user.id)
     if name == '/myid':
-        await send(context, chat, f'Ваш Telegram ID: {update.effective_user.id}')
+        await send(context, chat, DATA.text(34, user_id=update.effective_user.id))
     elif name == '/start':
-        await template(context, chat, 1)
+        await template(context, chat, 1, no_buttons=True)
         await menu(context, chat)
     elif name == '/menu':
         await menu(context, chat)
@@ -89,24 +133,14 @@ async def command(update, context):
         await template(context, chat, 26)
     elif name in ('/report', '/logs'):
         if update.effective_user.id != OPERATOR:
-            await send(context, chat, 'Команда доступна только оператору.')
+            await send(context, chat, DATA.text(35))
             return
         if name == '/logs':
             from core import verify
             n, head = verify(JOURNAL.path)
-            await send(context, chat, f'Записей в журнале: {n}\nПоследний хэш:\n{head}')
+            await send(context, chat, DATA.text(36, count=n, hash=head))
         else:
-            labels = {'appeals': 'Обращения', 'template_messages': 'Шаблонные сообщения',
-                      'knowledge_answers': 'Ответы из CSV', 'operator_questions': 'Вопросы оператору',
-                      'operator_answers': 'Ответы оператора', 'complaints': 'Жалобы',
-                      'bot_up': 'Лайки боту', 'bot_down': 'Дизлайки боту',
-                      'operator_up': 'Лайки оператору', 'operator_down': 'Дизлайки оператору'}
-            lines = ['Статистика'] + [f'{v}: {STATS.get(k, 0)}' for k, v in labels.items()]
-            for source, label in [('bot', 'Бот'), ('operator', 'Оператор')]:
-                good, bad = STATS.get(source + '_up', 0), STATS.get(source + '_down', 0)
-                lines.append(f'{label}: ' + (f'{good / (good + bad):.1%} положительных оценок' if good + bad else 'пока нет оценок'))
-            lines.append('Уникальные пользователи в этом этапе не учитываются.')
-            await send(context, chat, '\n'.join(lines))
+            await send(context, chat, report())
 
 
 async def answer(context, chat, question, text, source):
@@ -120,39 +154,71 @@ async def answer(context, chat, question, text, source):
 
 async def handoff(context, chat, question, complaint=False):
     if not OPERATOR:
-        await send(context, chat, 'Оператор пока не подключён. Попробуйте позже.', Markup([nav()]))
+        await send(context, chat, DATA.text(37), Markup([nav()]))
         return
     if len(PENDING) >= 1000:
-        await send(context, chat, 'Очередь заполнена. Попробуйте позже.', Markup([nav()]))
+        await send(context, chat, DATA.text(38), Markup([nav()]))
         return
     key = secrets.token_hex(6)
     try:
-        await send(context, OPERATOR,
-            f'{"Жалоба" if complaint else "Вопрос"} №{key}\n\n{question}\n\n'
-            f'Ответ: /reply {key} текст ответа')
+        sent = await send(context, OPERATOR,
+            DATA.text(39, kind='Жалоба' if complaint else 'Вопрос', ticket=key, question=question))
     except TelegramError:
         JOURNAL.record('operator_delivery_failed')
-        await send(context, chat, 'Не удалось передать обращение оператору. Попробуйте позже.', Markup([nav()]))
+        await send(context, chat, DATA.text(40), Markup([nav()]))
         return
-    PENDING[key] = {'chat': chat, 'question': question, 'complaint': complaint}
-    count('complaints' if complaint else 'operator_questions')
+    PENDING[key] = {'chat': chat, 'question': question, 'complaint': complaint,
+                    'operator_messages': [m.message_id for m in sent], 'delivered': False}
+    if not complaint:
+        count('operator_questions')
     await template(context, chat, 33 if complaint else 28)
+    return True
 
 
 async def reply(update, context):
     if update.effective_chat.type != 'private' or update.effective_user.id != OPERATOR:
         return
-    parts = update.message.text.split(maxsplit=2)
-    if len(parts) != 3 or parts[1] not in PENDING:
-        await update.message.reply_text('Формат: /reply номер текст. Номер должен быть из активного обращения.')
+    original = getattr(update.message, 'reply_to_message', None)
+    raw = update.message.text or ''
+    key, text = None, raw
+    if original:
+        key = next((k for k, item in PENDING.items()
+                    if original.message_id in item.get('operator_messages', [])), None)
+        if raw.split(maxsplit=1)[0:1] == ['/reply']:
+            text = raw.partition(' ')[2]
+    elif raw.startswith('/reply'):
+        parts = raw.split(maxsplit=2)
+        if len(parts) == 3:
+            key, text = parts[1:]
+    if key not in PENDING:
+        await update.message.reply_text(DATA.text(41))
         return
-    text = parts[2]
-    item = PENDING[parts[1]]
-    # Operator replies may contain official links; personal data still need manual review.
-    await answer(context, item['chat'], item['question'], text, 'operator')
-    del PENDING[parts[1]]
-    count('complaint_answers' if item['complaint'] else 'operator_answers')
-    await update.message.reply_text('Ответ доставлен.')
+    if not text.strip():
+        await update.message.reply_text(DATA.text(42))
+        return
+    # Preserve official URLs in answers; reject common personal-data patterns.
+    without_urls = re.sub(r'https?://[^\s]+', '', text)
+    if blocked(without_urls):
+        await update.message.reply_text(DATA.text(43))
+        return
+    item = PENDING[key]
+    if not item.get('delivered'):
+        if item['complaint']:
+            await send(context, item['chat'], text, Markup([nav()]))
+        else:
+            await answer(context, item['chat'], item['question'], text, 'operator')
+        item['delivered'] = True
+        item['answer'] = text
+        count('complaint_answers' if item['complaint'] else 'operator_answers')
+    if not item['complaint']:
+        try:
+            DATA.learn(item['question'], item['answer'])
+        except (OSError, ValueError):
+            JOURNAL.record('knowledge_save_failed')
+            await update.message.reply_text(DATA.text(44))
+            return
+        JOURNAL.record('knowledge_updated')
+    del PENDING[key]
 
 
 async def callback(update, context):
@@ -161,6 +227,7 @@ async def callback(update, context):
     query = update.callback_query
     await query.answer()
     chat, action = update.effective_chat.id, query.data
+    visit(update.effective_user.id)
     JOURNAL.record('button_' + action.split(':')[0])
     if action == 'menu':
         await menu(context, chat)
@@ -182,42 +249,70 @@ async def callback(update, context):
         if mode in prompts:
             count('appeals')
             context.user_data['mode'] = mode
-            await template(context, chat, prompts[mode])
+            await template(context, chat, prompts[mode], no_buttons=mode in ('points', 'program'))
     elif action.startswith(('up:', 'down:', 'escalate:')):
         kind, key = action.split(':')
         item = ANSWERS.get(key)
         if not item or item['chat'] != chat:
-            await send(context, chat, 'Это действие устарело. Задайте вопрос заново.', Markup([nav()]))
+            await send(context, chat, DATA.text(45), Markup([nav()]))
             return
         if kind == 'escalate':
+            if item['source'] == 'operator':
+                return
             if not item.get('escalated'):
-                item['escalated'] = True
-                await handoff(context, chat, item['question'])
+                item['escalated'] = bool(await handoff(context, chat, item['question']))
             return
         if item['voted']:
             return
+        # Edit only the clicked answer; keep its navigation buttons.
+        await query.edit_message_reply_markup(reply_markup=Markup([nav()]))
         item['voted'] = True
         count(item['source'] + '_' + kind)
         if kind == 'up':
             await template(context, chat, 31)
             await menu(context, chat)
         else:
-            await template(context, chat, 32, Markup([
-                [Button('Переформулировать вопрос', callback_data='ask:question')],
-                [Button('Передать вопрос оператору', callback_data=f'escalate:{key}')], nav()]))
+            rows = [[Button('Переформулировать вопрос', callback_data='ask:question')]]
+            if item['source'] != 'operator':
+                rows.append([Button('Передать вопрос оператору', callback_data=f'escalate:{key}')])
+            rows.append(nav())
+            await template(context, chat, 54 if item['source'] == 'operator' else 32, Markup(rows))
 
 
 async def message(update, context):
     if update.effective_chat.type != 'private':
         return
+    # Operator replies must be handled before the ordinary input/link filter.
+    if update.effective_user.id == OPERATOR and getattr(update.message, 'reply_to_message', None):
+        await reply(update, context)
+        return
+    visit(update.effective_user.id)
     chat, text = update.effective_chat.id, update.message.text
     JOURNAL.record('incoming_message')
+    mode = context.user_data.get('mode', 'question')
     if not text or len(text) > 3000 or blocked(text):
-        await send(context, chat, 'Пришлите короткий текст вопроса без файлов, ссылок и персональных данных.', Markup([nav()]))
+        await send(context, chat, DATA.text(46),
+                   None if mode in ('points', 'program') else Markup([nav()]))
         return
     count('appeals')
-    mode = context.user_data.pop('mode', 'question')
+    if mode in ('points', 'program'):
+        found = DATA.program_answer(text, mode)
+        prefix = 'Проходные баллы по программе: ' if mode == 'points' else 'Информация о программе: '
+        question = prefix + text
+        if found:
+            context.user_data['mode'] = 'question'
+            await answer(context, chat, question, found, 'bot')
+            count('knowledge_answers')
+        else:
+            # Until AI/site search is connected, unresolved programs go to the operator.
+            # Keep the input mode on delivery failure so the user can retry.
+            if await handoff(context, chat, question):
+                context.user_data['mode'] = 'question'
+        return
+    context.user_data['mode'] = 'question'
     if mode in ('operator', 'complaint'):
+        if mode == 'complaint':
+            count('complaints')
         await handoff(context, chat, text, complaint=mode == 'complaint')
         return
     found = DATA.exact_answer(text)
@@ -225,7 +320,6 @@ async def message(update, context):
         await answer(context, chat, text, found, 'bot')
         count('knowledge_answers')
     else:
-        # No semantic guessing in the first stage: an unknown question goes to a human.
         await handoff(context, chat, text)
 
 
@@ -238,7 +332,7 @@ async def error(update, context):
     JOURNAL.record('handler_error_' + type(context.error).__name__)
     if update and update.effective_chat:
         try:
-            await send(context, update.effective_chat.id, 'Не удалось выполнить действие. Попробуйте ещё раз.', Markup([nav()]))
+            await send(context, update.effective_chat.id, DATA.text(48), Markup([nav()]))
         except TelegramError:
             pass
 
