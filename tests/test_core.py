@@ -39,7 +39,7 @@ class CoreTests(unittest.TestCase):
             Journal(path).record('first')
             Journal(path).record('second')
             self.assertEqual(verify(path)[0], 2)
-            self.assertEqual(json.loads(path.read_text().splitlines()[1])['case_id'], 2)
+            self.assertEqual(json.loads(path.read_text().splitlines()[1])['sequence'], 2)
 
     def test_input_filter(self):
         for value in ['https://example.com', 'test@example.com', '+7 (999) 123-45-67', 'меня зовут Егор']:

@@ -120,41 +120,8 @@ class Data:
         return '\n'.join(dict.fromkeys(lines)) or None
 
 
-def digest(record):
-    return hashlib.sha256(json.dumps(record, ensure_ascii=False,
-                          sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-
-
-def verify(path):
-    previous = '0' * 64
-    count = 0
-    if not Path(path).exists():
-        return count, previous
-    with Path(path).open(encoding='utf-8') as f:
-        for count, line in enumerate(f, 1):
-            record = json.loads(line)
-            actual = record.pop('hash')
-            if record['previous_hash'] != previous or digest(record) != actual:
-                raise ValueError(f'Нарушена цепочка: строка {count}')
-            previous = actual
-    return count, previous
-
-
-class Journal:
-    def __init__(self, path):
-        self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.count, self.previous = verify(self.path)
-
-    def record(self, category):
-        record = {'case_id': self.count + 1,
-                  'time': datetime.now(timezone.utc).isoformat(),
-                  'category': category, 'previous_hash': self.previous}
-        value = digest(record)
-        with self.path.open('a', encoding='utf-8') as f:
-            f.write(json.dumps({**record, 'hash': value}, ensure_ascii=False) + '\n')
-        self.count += 1
-        self.previous = value
+# Backwards-compatible imports for scripts and existing tests.
+from audit import Journal, verify, digest
 
 
 def blocked(text):

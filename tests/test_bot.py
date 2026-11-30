@@ -240,7 +240,6 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('web_answers', bot.STATS)
 
     async def test_program_facts_do_not_stop_ai_description_search(self):
-        bot.DATA.learn('Информация о программе: Бизнес-информатика', 'Только проходной балл: 274')
         self.context.user_data['mode'] = 'program'
         with patch.dict(bot.os.environ, {'GIGACHAT_CREDENTIALS':'test'}), patch.object(bot.AI_CLIENT, 'answer', new=AsyncMock(return_value=('Описание программы', ['https://bmstu.ru/bachelor/majors/biznes']))) as ai:
             await bot.message(self.update('Бизнес-информатика'), self.context)
@@ -249,3 +248,66 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot.STATS['web_answers'],1)
         self.assertNotIn('knowledge_answers', bot.STATS)
         self.assertIn('Описание программы', self.context.bot.send_message.call_args.args[1])
+
+    async def test_ai_like_saves_answer_and_sources_only_once(self):
+        question='Уникальный вопрос для ИИ'
+        text='Ответ по источнику\nhttps://bmstu.ru/admission'
+        await bot.answer(self.context,123,question,text,'bot',learn_on_like=True)
+        self.assertIsNone(bot.DATA.exact_answer(question))
+        key=next(iter(bot.ANSWERS))
+        await bot.callback(self.update(action='up:'+key),self.context)
+        self.assertEqual(bot.DATA.exact_answer(question),text)
+        self.assertEqual(Data(bot.DATA.root).exact_answer(question),text)
+        await bot.callback(self.update(action='up:'+key),self.context)
+        self.assertEqual(bot.STATS['bot_up'],1)
+        await bot.message(self.update(question),self.context)
+        self.assertEqual(bot.STATS['knowledge_answers'],1)
+
+    async def test_ai_dislike_and_foreign_like_do_not_learn(self):
+        await bot.answer(self.context,123,'Не сохранять','Ответ','bot',learn_on_like=True)
+        key=next(iter(bot.ANSWERS))
+        await bot.callback(self.update(user=999,action='up:'+key),self.context)
+        await bot.callback(self.update(action='down:'+key),self.context)
+        self.assertIsNone(bot.DATA.exact_answer('Не сохранять'))
+
+    async def test_like_save_failure_can_be_retried(self):
+        await bot.answer(self.context,123,'Новый ответ ИИ','Ответ','bot',learn_on_like=True)
+        key=next(iter(bot.ANSWERS))
+        with patch.object(bot.DATA,'learn',side_effect=PermissionError):
+            await bot.callback(self.update(action='up:'+key),self.context)
+        self.assertFalse(bot.ANSWERS[key]['voted'])
+        self.assertNotIn('bot_up',bot.STATS)
+        await bot.callback(self.update(action='up:'+key),self.context)
+        self.assertEqual(bot.DATA.exact_answer('Новый ответ ИИ'),'Ответ')
+        self.assertEqual(bot.STATS['bot_up'],1)
+
+    async def test_one_case_follows_input_operator_answer_and_rating(self):
+        import json
+        await bot.callback(self.update(action='ask:operator'),self.context)
+        await bot.message(self.update('Вопрос о поступлении'),self.context)
+        case=next(iter(bot.PENDING.values()))['case_id']
+        await bot.message(self.update('Ответ',user=456,reply_to=701),self.context)
+        key=next(iter(bot.ANSWERS))
+        await bot.callback(self.update(action='up:'+key),self.context)
+        rows=[json.loads(line) for line in bot.JOURNAL.path.read_text().splitlines()]
+        self.assertEqual({row['case_id'] for row in rows},{case})
+        self.assertTrue(all('timestamp' in row and 'activity' in row for row in rows))
+        self.assertNotIn('Вопрос о поступлении',bot.JOURNAL.path.read_text())
+
+    async def test_like_does_not_replace_existing_answer(self):
+        bot.DATA.learn('Вопрос о базе','Проверенный ответ')
+        await bot.answer(self.context,123,'ВОПРОС О БАЗЕ!','Другой ответ','bot',learn_on_like=True)
+        key=next(iter(bot.ANSWERS))
+        await bot.callback(self.update(action='up:'+key),self.context)
+        self.assertEqual(bot.DATA.exact_answer('Вопрос о базе'),'Проверенный ответ')
+
+    async def test_liked_program_answer_reused_without_ai(self):
+        question='Информация о программе: Программа для теста'
+        await bot.answer(self.context,123,question,'Описание и источник https://bmstu.ru','bot',learn_on_like=True)
+        key=next(iter(bot.ANSWERS))
+        await bot.callback(self.update(action='up:'+key),self.context)
+        self.context.user_data['mode']='program'
+        with patch.dict(bot.os.environ, {'GIGACHAT_CREDENTIALS':'test'}), patch.object(bot.AI_CLIENT,'answer',new=AsyncMock()) as ai:
+            await bot.message(self.update('Программа для теста'),self.context)
+        ai.assert_not_awaited()
+        self.assertEqual(bot.STATS['knowledge_answers'],1)

@@ -5,6 +5,8 @@ import secrets
 import hashlib
 import hmac
 import re
+from functools import wraps
+from audit import CURRENT_CASE
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -35,6 +37,51 @@ MENU = [
     ('Другой вопрос', 'ask:question'), ('Отправить жалобу', 'ask:complaint'),
     ('Задать вопрос оператору', 'ask:operator'),
 ]
+
+
+def audited(kind):
+    """Bind one anonymous case to a whole handler, restoring nested contexts."""
+    def decorate(handler):
+        @wraps(handler)
+        async def wrapped(update, context):
+            if update.effective_chat.type != 'private':
+                return await handler(update, context)
+            case = None
+            if kind == 'callback':
+                action = update.callback_query.data
+                if not action.startswith(('up:', 'down:', 'escalate:')):
+                    context.user_data.pop('input_case_id', None)
+                if action.startswith(('up:', 'down:', 'escalate:')):
+                    item = ANSWERS.get(action.split(':', 1)[1])
+                    if item and item['chat'] == update.effective_chat.id:
+                        case = item.get('case_id')
+            if kind in ('message', 'reply'):
+                original = getattr(update.message, 'reply_to_message', None)
+                if update.effective_user.id == OPERATOR:
+                    item = next((p for p in PENDING.values() if original and
+                        original.message_id in p.get('operator_messages', [])), None)
+                    raw = update.message.text or ''
+                    if not item and raw.startswith('/reply '):
+                        item = PENDING.get(raw.split(maxsplit=2)[1])
+                    if item: case = item.get('case_id')
+                if not case and not original:
+                    case = context.user_data.pop('input_case_id', None)
+            case = case or CURRENT_CASE.get() or secrets.token_hex(12)
+            token = CURRENT_CASE.set(case)
+            try:
+                JOURNAL.record(kind + '_received')
+                result = await handler(update, context)
+                if kind == 'message' and context.user_data.get('mode') in ('points','program'):
+                    context.user_data['input_case_id'] = case
+                JOURNAL.record(kind + '_completed')
+                return result
+            except Exception as exc:
+                JOURNAL.record('handler_failed_' + type(exc).__name__)
+                raise
+            finally:
+                CURRENT_CASE.reset(token)
+        return wrapped
+    return decorate
 
 
 def save_stats():
@@ -95,6 +142,7 @@ async def send(context, chat_id, text, keyboard=None):
     for i, part in enumerate(chunks):
         sent.append(await context.bot.send_message(chat_id, part or '—',
             reply_markup=keyboard if i == len(chunks) - 1 else None))
+    JOURNAL.record('message_sent')
     return sent
 
 
@@ -110,16 +158,18 @@ async def template(context, chat_id, number, keyboard=None, no_buttons=False):
 
 async def menu(context, chat_id):
     context.user_data['mode'] = 'question'
+    context.user_data.pop('input_case_id', None)
     await template(context, chat_id, 21,
                    Markup([[Button(label, callback_data=action)] for label, action in MENU]))
 
 
+@audited('command')
 async def command(update, context):
     if update.effective_chat.type != 'private':
         return
     chat = update.effective_chat.id
     name = update.message.text.split()[0].split('@')[0]
-    JOURNAL.record('command_' + name.lstrip('/'))
+    JOURNAL.record('command_' + name.lstrip('/') if name in ('/start','/menu','/complaint','/report','/myid') else 'unknown_command')
     if name in ('/start', '/menu', '/complaint'):
         visit(update.effective_user.id)
     if name == '/myid':
@@ -132,26 +182,24 @@ async def command(update, context):
     elif name == '/complaint':
         count('appeals')
         context.user_data['mode'] = 'complaint'
+        context.user_data['input_case_id'] = JOURNAL.case_id
         await template(context, chat, 26)
-    elif name in ('/report', '/logs'):
+    elif name == '/report':
         if update.effective_user.id != OPERATOR:
             await send(context, chat, DATA.text(35))
             return
-        if name == '/logs':
-            from core import verify
-            n, head = verify(JOURNAL.path)
-            await send(context, chat, DATA.text(36, count=n, hash=head))
-        else:
-            await send(context, chat, report())
+        await send(context, chat, report())
 
 
-async def answer(context, chat, question, text, source):
+async def answer(context, chat, question, text, source, learn_on_like=False):
     key = secrets.token_hex(6)
-    ANSWERS[key] = {'chat': chat, 'question': question, 'source': source, 'voted': False}
+    ANSWERS[key] = {'chat': chat, 'question': question, 'source': source, 'voted': False,
+                    'answer': text, 'learn_on_like': learn_on_like, 'case_id': JOURNAL.case_id}
     if len(ANSWERS) > 1000:
         del ANSWERS[next(iter(ANSWERS))]
     await send(context, chat, text, Markup([
         [Button('👍', callback_data=f'up:{key}'), Button('👎', callback_data=f'down:{key}')], nav()]))
+    JOURNAL.record('answer_delivered_' + source)
 
 
 async def handoff(context, chat, question, complaint=False):
@@ -169,7 +217,7 @@ async def handoff(context, chat, question, complaint=False):
         JOURNAL.record('operator_delivery_failed')
         await send(context, chat, DATA.text(40), Markup([nav()]))
         return
-    PENDING[key] = {'chat': chat, 'question': question, 'complaint': complaint,
+    PENDING[key] = {'case_id': JOURNAL.case_id, 'chat': chat, 'question': question, 'complaint': complaint,
                     'operator_messages': [m.message_id for m in sent], 'delivered': False}
     if not complaint:
         count('operator_questions')
@@ -177,6 +225,7 @@ async def handoff(context, chat, question, complaint=False):
     return True
 
 
+@audited('reply')
 async def reply(update, context):
     if update.effective_chat.type != 'private' or update.effective_user.id != OPERATOR:
         return
@@ -223,6 +272,7 @@ async def reply(update, context):
     del PENDING[key]
 
 
+@audited('callback')
 async def callback(update, context):
     if update.effective_chat.type != 'private':
         return
@@ -230,7 +280,7 @@ async def callback(update, context):
     await query.answer()
     chat, action = update.effective_chat.id, query.data
     visit(update.effective_user.id)
-    JOURNAL.record('button_' + action.split(':')[0])
+    JOURNAL.record('button_received')
     if action == 'menu':
         await menu(context, chat)
     elif action in ('faculties', 'back_faculties'):
@@ -251,6 +301,7 @@ async def callback(update, context):
         if mode in prompts:
             count('appeals')
             context.user_data['mode'] = mode
+            context.user_data['input_case_id'] = JOURNAL.case_id
             await template(context, chat, prompts[mode], no_buttons=mode in ('points', 'program'))
     elif action.startswith(('up:', 'down:', 'escalate:')):
         kind, key = action.split(':')
@@ -266,6 +317,19 @@ async def callback(update, context):
             return
         if item['voted']:
             return
+        if kind == 'up' and item.get('learn_on_like'):
+            try:
+                # Preserve an existing curated answer; normalize punctuation/case
+                # for duplicate detection. Semantic guesses must not merge facts.
+                if DATA.exact_answer(item['question']) is None:
+                    DATA.learn(item['question'], item['answer'])
+                    JOURNAL.record('ai_answer_saved_after_like')
+                else:
+                    JOURNAL.record('knowledge_duplicate_skipped')
+            except (OSError, ValueError):
+                JOURNAL.record('ai_answer_save_failed')
+                await send(context, chat, DATA.text(61))
+                return
         # Edit only the clicked answer; keep its navigation buttons.
         await query.edit_message_reply_markup(reply_markup=Markup([nav()]))
         item['voted'] = True
@@ -285,10 +349,12 @@ async def ai_or_operator(context, chat, question):
     if os.getenv('GIGACHAT_CREDENTIALS'):
         await send(context, chat, DATA.text(55))
         try:
+            JOURNAL.record('ai_search_started')
             prompt = DATA.text(57) + '\n' + DATA.text(60)
             if question.startswith('Информация о программе: '):
                 prompt += '\n' + DATA.text(59)
             result = await AI_CLIENT.answer(question, DATA.records, prompt)
+            JOURNAL.record('ai_search_found' if result else 'ai_search_no_answer')
         except Exception as exc:
             # Never log requests, credentials, provider response bodies or user text.
             JOURNAL.record('ai_error_' + type(exc).__name__)
@@ -296,13 +362,14 @@ async def ai_or_operator(context, chat, question):
         if result:
             text, sources = result
             await answer(context, chat, question,
-                         DATA.text(56, answer=text, sources='\n'.join(sources)), 'bot')
+                         DATA.text(56, answer=text, sources='\n'.join(sources)), 'bot', learn_on_like=True)
             count('web_answers')
             return True
         await send(context, chat, DATA.text(58))
     return await handoff(context, chat, question)
 
 
+@audited('message')
 async def message(update, context):
     if update.effective_chat.type != 'private':
         return
@@ -320,9 +387,9 @@ async def message(update, context):
         return
     count('appeals')
     if mode in ('points', 'program'):
-        # With AI enabled, always retrieve a full program description, even if
-        # an older operator answer contains only a fragment of information.
-        found = None if mode == 'program' and os.getenv('GIGACHAT_CREDENTIALS') else DATA.program_answer(text, mode)
+        # Reuse an explicit learned answer; unrelated facts/scores still do not
+        # replace a program description.
+        found = DATA.program_answer(text, mode)
         prefix = 'Проходные баллы по программе: ' if mode == 'points' else 'Информация о программе: '
         question = prefix + text
         if found:
@@ -349,6 +416,7 @@ async def message(update, context):
 
 
 async def init(app):
+    JOURNAL.record('bot_started')
     await app.bot.set_my_commands([('start', 'Начать'), ('menu', 'Главное меню'), ('complaint', 'Отправить жалобу')])
 
 
@@ -367,10 +435,10 @@ def main():
     if not token:
         raise SystemExit('Заполните TELEGRAM_BOT_TOKEN в .env. Инструкция — в README.md.')
     app = Application.builder().token(token).concurrent_updates(False).post_init(init).build()
-    app.add_handler(CommandHandler(['start', 'menu', 'complaint', 'report', 'logs', 'myid'], command))
+    app.add_handler(CommandHandler(['start', 'menu', 'complaint', 'report', 'myid'], command))
     app.add_handler(CommandHandler('reply', reply))
     app.add_handler(CallbackQueryHandler(callback))
-    app.add_handler(MessageHandler(filters.ALL, message))
+    app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, message))
     app.add_error_handler(error)
     app.run_polling(allowed_updates=['message', 'callback_query'])
 
