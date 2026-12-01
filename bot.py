@@ -15,12 +15,13 @@ from telegram import InlineKeyboardButton as Button, InlineKeyboardMarkup as Mar
 from telegram.ext import Application, CommandHandler, CallbackQueryHandler, MessageHandler, filters
 from telegram.error import TelegramError
 from core import Data, Journal, blocked
-from ai_search import AI
+from ai_search import AI, OffTopic
+from topics import clearly_off_topic
 
 ROOT = Path(__file__).resolve().parent
 load_dotenv(ROOT / '.env')
 DATA = Data(ROOT / 'data')
-AI_CLIENT = AI()
+AI_CLIENT = AI(topic_prompt=DATA.text(62), fallback_template=DATA.text(63))
 JOURNAL = Journal(ROOT / 'runtime' / 'actions.jsonl')
 OPERATOR = int(os.getenv('OPERATOR_ID', '0'))
 PENDING = {}  # Chat IDs and question texts are held in memory only.
@@ -345,6 +346,12 @@ async def callback(update, context):
             await template(context, chat, 54 if item['source'] == 'operator' else 32, Markup(rows))
 
 
+async def reject_off_topic(context, chat):
+    JOURNAL.record('off_topic_rejected')
+    await send(context, chat, DATA.text(29))
+    await menu(context, chat)
+
+
 async def ai_or_operator(context, chat, question):
     if os.getenv('GIGACHAT_CREDENTIALS'):
         await send(context, chat, DATA.text(55))
@@ -355,6 +362,9 @@ async def ai_or_operator(context, chat, question):
                 prompt += '\n' + DATA.text(59)
             result = await AI_CLIENT.answer(question, DATA.records, prompt)
             JOURNAL.record('ai_search_found' if result else 'ai_search_no_answer')
+        except OffTopic:
+            await reject_off_topic(context, chat)
+            return True
         except Exception as exc:
             # Never log requests, credentials, provider response bodies or user text.
             JOURNAL.record('ai_error_' + type(exc).__name__)
@@ -386,6 +396,9 @@ async def message(update, context):
                    None if mode in ('points', 'program') else Markup([nav()]))
         return
     count('appeals')
+    if mode != 'complaint' and clearly_off_topic(text):
+        await reject_off_topic(context, chat)
+        return
     if mode in ('points', 'program'):
         # Reuse an explicit learned answer; unrelated facts/scores still do not
         # replace a program description.

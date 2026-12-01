@@ -311,3 +311,27 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             await bot.message(self.update('Программа для теста'),self.context)
         ai.assert_not_awaited()
         self.assertEqual(bot.STATS['knowledge_answers'],1)
+
+    async def test_binary_search_task_rejected_before_ai_or_operator(self):
+        for mode in ('question', 'program'):
+            self.context.user_data['mode'] = mode
+            with patch.object(bot.AI_CLIENT, 'answer', new=AsyncMock()) as ai:
+                await bot.message(self.update('напиши мне алгоритм бинарного поиска на питоне'), self.context)
+                ai.assert_not_awaited()
+            self.assertFalse(bot.PENDING)
+            texts = [call.args[1] for call in self.context.bot.send_message.call_args_list]
+            self.assertIn(bot.DATA.text(29), texts)
+            self.assertEqual(self.context.user_data['mode'], 'question')
+
+    async def test_semantically_off_topic_never_handed_to_operator(self):
+        with patch.dict(bot.os.environ, {'GIGACHAT_CREDENTIALS':'test'}), patch.object(bot.AI_CLIENT, 'answer', new=AsyncMock(side_effect=bot.OffTopic)):
+            await bot.message(self.update('Придумай рассказ о море'), self.context)
+        self.assertFalse(bot.PENDING)
+        self.assertIn(bot.DATA.text(29), [call.args[1] for call in self.context.bot.send_message.call_args_list])
+
+    async def test_programming_curriculum_question_is_allowed(self):
+        question='Изучают ли алгоритм бинарного поиска на направлении прикладная математика?'
+        with patch.dict(bot.os.environ, {'GIGACHAT_CREDENTIALS':'test'}), patch.object(bot.AI_CLIENT, 'answer', new=AsyncMock(return_value=None)) as ai:
+            await bot.message(self.update(question), self.context)
+            ai.assert_awaited_once()
+        self.assertTrue(bot.PENDING)

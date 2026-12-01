@@ -36,7 +36,7 @@ def official(url):
 
 def program_match(query, programs):
     """Order-insensitive typo matching, only against names returned by the site."""
-    items = {p['url']: p for p in programs}
+    items = {p['url'].replace('https://mirror.bmstu.ru', 'https://bmstu.ru', 1): p for p in programs}
     exact = [p for p in items.values()
              if normalized(query) in (normalized(p['name']), normalized(p['code']))]
     if len(exact) == 1:
@@ -63,8 +63,31 @@ def program_match(query, programs):
     return None
 
 
+def compact_program(value):
+    def plain(text, limit=4500):
+        return BeautifulSoup(text or '', 'html.parser').get_text(' ', strip=True)[:limit]
+    chairs = []
+    for item in value.get('chairs', {}).get('items', []):
+        profiles = [{k: plain(p.get(k), 2200) for k in ('name', 'code', 'description')}
+                    for p in item.get('educationalProgram', {}).get('items', [])]
+        chairs.append({k: item.get(k, '') for k in ('title', 'code', 'faculty', 'oldPoints')})
+        chairs[-1]['educationalProgram'] = {'items': profiles}
+    return {'description': plain(value.get('description')),
+            'additional': value.get('additional', {}),
+            'courses': value.get('courses', {}), 'chairs': {'items': chairs},
+            'price': value.get('price', []), 'points': value.get('points', []),
+            'places': value.get('places', [])}
+
+
+class OffTopic(ValueError):
+    """The request is unrelated to admissions; never escalate it."""
+
+
 class AI:
-    def __init__(self):
+    def __init__(self, topic_prompt="", fallback_template=""):
+        self.topic_prompt = topic_prompt
+        self.fallback_template = fallback_template
+        self.mirror_until = 0
         self.token = None
         self.expires = 0
         self.pages = {}
@@ -105,6 +128,8 @@ class AI:
         if cached and time.monotonic() - cached[0] < 900:
             return cached[1]
         original = url
+        if time.monotonic() < self.mirror_until and urlsplit(url).hostname == "bmstu.ru":
+            url = url.replace("https://bmstu.ru", "https://mirror.bmstu.ru", 1)
         for _ in range(5):
             if not official(url):
                 raise ValueError('untrusted source')
@@ -113,6 +138,7 @@ class AI:
                     url = urljoin(url, r.headers['location'])
                     continue
                 if r.status_code in (403, 503) and urlsplit(url).hostname == 'bmstu.ru':
+                    self.mirror_until = time.monotonic() + 900
                     url = url.replace('https://bmstu.ru', 'https://mirror.bmstu.ru', 1)
                     continue
                 r.raise_for_status()
@@ -156,6 +182,7 @@ class AI:
             content = ''
             programs = []
             has_description = False
+            card = None
             if node:
                 state = json.loads(node.string)['props']['initialState']
                 # Only relevant slices; avoid menus and staff/contact records.
@@ -174,7 +201,8 @@ class AI:
                                          'url': urljoin(url, '/bachelor/majors/' + item['slug'])}
                                         for item in value.get('data', []) if item.get('slug')]
                         if key == 'bachelorMajorsDetails':
-                            has_description = bool(BeautifulSoup(value.get('description') or '', 'html.parser').get_text(strip=True))
+                            card = compact_program(value)
+                            has_description = bool(card['description'])
                         def clean(x):
                             if isinstance(x, list): return [clean(v) for v in x]
                             if not isinstance(x, dict): return x
@@ -200,11 +228,12 @@ class AI:
                                 if re.fullmatch(r'[А-ЯЁ]+\d+', str(x.get('code', ''))) or re.match(r'^[А-ЯЁ]+\d+ ', str(x.get('title', ''))):
                                     links[urljoin(url, '/chair/' + slug)] = str(x.get('title', ''))
                             return result
-                        content += json.dumps(clean(value), ensure_ascii=False) + '\n'
+                        cleaned = clean(value)  # Discover links before reducing the model context.
+                        content += json.dumps(card if card is not None else cleaned, ensure_ascii=False) + '\n'
             if not content:
                 for n in soup(['script', 'style', 'nav', 'footer', 'header']): n.decompose()
                 content = soup.get_text(' ', strip=True)
-            result = {'url': url, 'text': content[:35000], 'programs': programs, 'has_description': has_description, 'links': dict(sorted(links.items(), key=lambda item: (not any(part in item[0] for part in ('/faculty/', '/chair/', '/bachelor/majors/')), item[0]))[:100])}
+            result = {'url': url, 'text': content[:35000], 'programs': programs, 'has_description': has_description, 'card': card, 'links': dict(sorted(links.items(), key=lambda item: (not any(part in item[0] for part in ('/faculty/', '/chair/', '/bachelor/majors/')), item[0]))[:100])}
             if len(self.pages) >= 64: self.pages.pop(next(iter(self.pages)))
             self.pages[original] = (time.monotonic(), result)
             return result
@@ -222,7 +251,10 @@ class AI:
         started = time.monotonic()
         try:
             result = await asyncio.wait_for(self._answer(question, records, prompt), timeout=55)
-            if result: self.reason = 'answered'
+            if result and self.reason == 'searching': self.reason = 'answered'
+        except OffTopic:
+            self.reason = 'off_topic'
+            raise
         except asyncio.TimeoutError:
             self.reason = 'total_timeout'
             raise
@@ -262,13 +294,14 @@ class AI:
                 query = original_query
             else:
                 plan = await self.chat(client,
-                    'Верни JSON {"query":"название направления или код, если есть в вопросе"}. '
+                    self.topic_prompt or 'Верни JSON {"query":"название направления или код, если есть в вопросе"}. '
                     'Не выдумывай коды. Если направления нет, query пустая строка.', question)
+                if plan.get('on_topic') is False:
+                    self.reason = 'off_topic'
+                    raise OffTopic()
                 query = str(plan.get('query', ''))[:150]
             if query:
                 terms = [query]
-                if is_program and not re.search(r'\d', query):
-                    terms += list(dict.fromkeys(w[:5] for w in normalized(query).split() if len(w) >= 5))[:2]
                 urls = ['https://bmstu.ru/bachelor/majors?search=' + quote(w) for w in terms]
             else:
                 urls = ['https://bmstu.ru/faculties-and-branches']
@@ -276,6 +309,14 @@ class AI:
                 urls = seeds[:2]
             else:
                 urls = seeds[:2] + urls
+            if describing:
+                known = [p for stamp, page in self.pages.values() if time.monotonic() - stamp < 900
+                         for p in page.get('programs', [])]
+                exact = [p for p in known if normalized(original_query) in
+                         (normalized(p['name']), normalized(p['code']))]
+                selected = program_match(original_query, exact)
+                if selected:
+                    urls = [selected['url']]
             pages, visited = [], set()
             original_query = original_query if is_program else query
             for step in range(5 if not is_program else 3):
@@ -303,7 +344,8 @@ class AI:
                     # Server search may require literal spelling. Short stems retrieve
                     # candidates; full names are then compared locally, conservatively.
                     terms = list(dict.fromkeys(w[:5] for w in normalized(original_query).split() if len(w) >= 5))[:3]
-                    extra_urls = ['https://bmstu.ru/bachelor/majors?search=' + quote(w) for w in terms]
+                    extra_urls = [u for w in terms
+                                  if (u := 'https://bmstu.ru/bachelor/majors?search=' + quote(w)) not in visited]
                     extra = await asyncio.gather(*(self.page(client, u) for u in extra_urls), return_exceptions=True)
                     visited.update(extra_urls)
                     pages.extend(p for p in extra if isinstance(p, dict))
@@ -331,22 +373,55 @@ class AI:
             if describing and not any(p.get('has_description') for p in pages):
                 self.reason = 'description_not_loaded'
                 return None
+            if describing:
+                # Catalogs and other programs are irrelevant once the card is loaded.
+                pages = [p for p in pages if p.get('has_description')]
             sources = [{'id': str(i), 'url': p['url'], 'text': p['text']} for i, p in enumerate(pages)]
-            result = await self.chat(client, prompt,
-                {'question': question, 'today': datetime.now(timezone(timedelta(hours=3))).date().isoformat(), 'knowledge': records[:100], 'sources': sources})
-            if result.get('found') is not True:
+            fallback = self.program_fallback(pages) if describing else None
+            try:
+                result = await self.chat(client, prompt,
+                    {'question': question, 'today': datetime.now(timezone(timedelta(hours=3))).date().isoformat(),
+                     'knowledge': [] if describing else records[:100], 'sources': sources})
+            except (httpx.HTTPError, ValueError, KeyError, TypeError):
+                if fallback:
+                    self.reason = 'program_card_fallback'
+                    return fallback
+                raise
+            if not isinstance(result, dict) or result.get('found') is not True:
                 self.reason = 'insufficient_evidence'
-                return None
+                return fallback
             text = result.get('answer')
             ids = result.get('sources', [])
-            if not isinstance(text, str) or not text.strip() or len(text) > 10000: return None
-            if not isinstance(ids, list) or any(not isinstance(i, str) for i in ids): return None
+            if not isinstance(text, str) or not text.strip() or len(text) > 10000: return fallback
+            if not isinstance(ids, list) or any(not isinstance(i, str) for i in ids): return fallback
             by_id = {s['id']: s['url'] for s in sources}
             if not ids or any(i not in by_id for i in ids):
                 self.reason = 'invalid_citations'
-                return None
+                return fallback
             if describing and not any(pages[int(i)].get('has_description') for i in ids):
                 return None
             # URLs come from retrieval, never from model-generated text.
             text = re.sub(r'https?://\S+', '', text).strip()
             return text, list(dict.fromkeys(by_id[i] for i in ids))
+
+    def program_fallback(self, pages):
+        if not self.fallback_template:
+            return None
+        for page in pages:
+            card = page.get('card')
+            if not card or not card['description']:
+                continue
+            info = card['additional']
+            chairs = []
+            for chair in card['chairs']['items']:
+                title = ' '.join(filter(None, [chair.get('code'), chair.get('title')]))
+                faculty = (chair.get('faculty') or {}).get('title', '')
+                profiles = '; '.join(p['name'] for p in chair['educationalProgram']['items'] if p.get('name'))
+                chairs.append(' — '.join(filter(None, [title, faculty, profiles])))
+            text = self.fallback_template.format(
+                name=info.get('name', ''), code=info.get('code', ''),
+                description=card['description'],
+                degree=info.get('scienceDegree', ''), period=info.get('studyPeriod', ''),
+                courses=', '.join(card['courses'].get('items', [])), chairs='\n'.join(chairs))
+            return text, [page['url']]
+        return None

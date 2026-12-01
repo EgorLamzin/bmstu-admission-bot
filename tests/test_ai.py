@@ -76,11 +76,12 @@ class AITests(unittest.IsolatedAsyncioTestCase):
                     'programs':[{'name':'Бизнес-информатика','code':'38.03.05','url':card}]}
         ai=AI()
         with patch.object(ai,'page',new=page), patch.object(ai,'chat',new=AsyncMock(side_effect=[
-            {'found':True,'answer':'Учат анализу данных и управлению ИТ.','sources':['3']}])) as chat:
+            {'found':True,'answer':'Учат анализу данных и управлению ИТ.','sources':['0']}])) as chat:
             result=await ai._answer('Информация о программе: Бизнес-информатика',[], 'prompt')
-        self.assertIn(card,requested)
+        self.assertEqual(len(requested), 2)
         self.assertEqual(result[1],[card])
         self.assertEqual(chat.await_count,1)
+        self.assertEqual(len(chat.call_args.args[2]['sources']), 1)
 
     async def test_program_without_description_cannot_return_scores(self):
         ai=AI()
@@ -114,7 +115,7 @@ class AITests(unittest.IsolatedAsyncioTestCase):
             return {'url':url,'text':'Нет совпадений','links':{},'programs':[]}
         ai=AI()
         with patch.object(ai,'page',new=page), patch.object(ai,'chat',new=AsyncMock(side_effect=[
-            {'found':True,'answer':'Описание программы','sources':['3']}])):
+            {'found':True,'answer':'Описание программы','sources':['0']}])):
             result=await ai._answer('Информация о программе: прикладная информатика и математике',[], 'prompt')
         self.assertIn(card,requested)
         self.assertEqual(result[1],[card])
@@ -149,3 +150,51 @@ class AITests(unittest.IsolatedAsyncioTestCase):
                 page=await AI().page(client,'https://ibm6.bmstu.ru/file.pdf')
         self.assertTrue(page['pdf'])
         self.assertIn('28.6',page['text'])
+
+    async def test_unrelated_semantic_query_never_downloads_pages(self):
+        from ai_search import OffTopic
+        ai = AI(topic_prompt='classify')
+        with patch.object(ai, 'chat', new=AsyncMock(return_value={'on_topic': False, 'query': ''})), patch.object(ai, 'page', new=AsyncMock()) as fetch:
+            with self.assertRaises(OffTopic):
+                await ai._answer('Придумай рассказ о космосе', [], 'prompt')
+            fetch.assert_not_awaited()
+
+    async def test_compact_card_keeps_all_departments_and_fallback_on_api_timeout(self):
+        from ai_search import compact_program
+        value = {'description':'<p>Математика, моделирование и анализ данных.</p>',
+                 'additional':{'name':'Прикладная математика','code':'01.03.04'},
+                 'chairs':{'items':[{'code':code, 'about':'History '*10000,
+                    'educationalProgram':{'items':[{'name':'Профиль '+code,'description':'<p>Описание профиля</p>'}]}}
+                    for code in ('ФН1','ФН2','ФН12')]}}
+        card = compact_program(value)
+        self.assertLess(len(json.dumps(card)), 3000)
+        self.assertEqual(len(card['chairs']['items']), 3)
+        url = 'https://bmstu.ru/bachelor/majors/math'
+        ai = AI(fallback_template='{name} {code}\n{description}\n{chairs}')
+        async def page(client, target):
+            if target == url:
+                return {'url':url,'text':json.dumps(card),'card':card,'has_description':True,'links':{}}
+            return {'url':target,'text':'catalog','links':{url:'Прикладная математика'},
+                    'programs':[{'name':'Прикладная математика','code':'01.03.04','url':url}]}
+        with patch.object(ai, 'page', new=page), patch.object(ai, 'chat', new=AsyncMock(side_effect=httpx.ReadTimeout('test'))):
+            result = await ai._answer('Информация о программе: прикладная математика', [], 'prompt')
+        self.assertEqual(result[1], [url])
+        self.assertIn('ФН12', result[0])
+        self.assertIn('01.03.04', result[0])
+
+    def test_exact_applied_math_is_not_longer_program(self):
+        from ai_search import program_match
+        items = [{'name':name,'code':code,'url':'https://bmstu.ru/'+code} for name,code in
+                 [('Прикладная математика','01.03.04'),('Прикладная математика и информатика','01.03.02')]]
+        self.assertEqual(program_match('прикладная математика', items)['code'], '01.03.04')
+
+    async def test_cached_index_opens_card_without_catalog(self):
+        import time
+        url='https://bmstu.ru/bachelor/majors/math'
+        ai=AI()
+        ai.pages['catalog']=(time.monotonic(), {'programs':[{'name':'Прикладная математика','code':'01.03.04','url':url}]})
+        with patch.object(ai, 'page', new=AsyncMock(return_value={'url':url,'text':'Описание','has_description':True,'links':{}})) as fetch, patch.object(ai, 'chat', new=AsyncMock(return_value={'found':True,'answer':'Описание','sources':['0']})):
+            result=await ai._answer('Информация о программе: прикладная математика', [], 'prompt')
+        self.assertEqual(fetch.await_count, 1)
+        self.assertEqual(fetch.call_args.args[1], url)
+        self.assertEqual(result[1], [url])
