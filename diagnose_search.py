@@ -16,7 +16,7 @@ async def main():
     data = Data(root / 'data')
     prompt = data.text(57) + '\n' + data.text(60)
     if question.startswith('Информация о программе: '): prompt += '\n' + data.text(59)
-    ai = AI(topic_prompt=data.text(62), fallback_template=data.text(63))
+    ai = AI(topic_prompt=data.text(62), fallback_template=data.text(63), citation_prompt=data.text(66), style_prompt=data.text(67), recommendation_prompt=data.text(74))
     try:
         result = await ai.answer(question, data.records, prompt)
         print(result[0] if result else 'Подтверждённого ответа нет.')

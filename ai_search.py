@@ -1,5 +1,6 @@
 """GigaChat with bounded retrieval of public BMSTU pages; no user IDs sent."""
 import asyncio
+import copy
 import hashlib
 import io
 from datetime import datetime, timedelta, timezone
@@ -18,6 +19,9 @@ import httpx
 import truststore
 from bs4 import BeautifulSoup
 from core import normalized
+from routing import recommendation_query, recommendation_terms
+
+SEARCH_TIMEOUT = 20.0
 
 
 def tls_context():
@@ -79,12 +83,38 @@ def compact_program(value):
             'places': value.get('places', [])}
 
 
+def resolve_citations(values, sources):
+    """Accept only known IDs or exact URLs of pages actually retrieved."""
+    if not isinstance(values, list) or not values:
+        return None
+    known = {source['id'] for source in sources}
+    urls = {source['url']: source['id'] for source in sources}
+    result = []
+    for value in values:
+        if type(value) is int:
+            value = str(value)
+        if not isinstance(value, str):
+            return None
+        value = value.strip()
+        if value not in known:
+            value = urls.get(value)
+        if value not in known:
+            return None
+        if value not in result:
+            result.append(value)
+    return result
+
+
 class OffTopic(ValueError):
     """The request is unrelated to admissions; never escalate it."""
 
 
 class AI:
-    def __init__(self, topic_prompt="", fallback_template=""):
+    def __init__(self, topic_prompt="", fallback_template="", citation_prompt="", style_prompt="", recommendation_prompt=""):
+        self.recommendation_prompt = recommendation_prompt
+        self.deadline = float("inf")
+        self.style_prompt = style_prompt
+        self.citation_prompt = citation_prompt
         self.topic_prompt = topic_prompt
         self.fallback_template = fallback_template
         self.mirror_until = 0
@@ -240,17 +270,30 @@ class AI:
         raise ValueError('redirect limit')
 
     async def answer(self, question, records, prompt):
+        # Per-request diagnostics and deadlines; bounded page/answer caches shared.
+        worker = copy.copy(self)
+        worker.trace = []
+        worker.deadline = time.monotonic() + SEARCH_TIMEOUT
+        try:
+            return await worker._bounded_answer(question, records, prompt)
+        finally:
+            self.trace, self.reason = worker.trace, worker.reason
+            if worker.expires > self.expires:
+                self.token, self.expires = worker.token, worker.expires
+            self.mirror_until = max(self.mirror_until, worker.mirror_until)
+
+    async def _bounded_answer(self, question, records, prompt):
         if not os.getenv('GIGACHAT_CREDENTIALS'):
             return None
         # Invalidate answers when the knowledge base changes. Cache contains no chat IDs.
         digest = hashlib.sha256(json.dumps([question, records, prompt,
-            os.getenv('GIGACHAT_MODEL')], ensure_ascii=False).encode()).hexdigest()
+            os.getenv('GIGACHAT_MODEL'), self.style_prompt, self.recommendation_prompt], ensure_ascii=False).encode()).hexdigest()
         cached = self.answers.get(digest)
         if cached and time.monotonic() - cached[0] < 900: return cached[1]
         self.trace, self.reason = [], 'searching'
         started = time.monotonic()
         try:
-            result = await asyncio.wait_for(self._answer(question, records, prompt), timeout=55)
+            result = await asyncio.wait_for(self._answer(question, records, prompt), timeout=SEARCH_TIMEOUT)
             if result and self.reason == 'searching': self.reason = 'answered'
         except OffTopic:
             self.reason = 'off_topic'
@@ -287,7 +330,11 @@ class AI:
                     seeds = [row['url'] for row in csv.DictReader(f)
                              if re.search(row['pattern'], question, re.I) and official(row['url'])]
             curriculum = bool(seeds and re.search(r'час|семестр|нагрузк|учебн.*план', question, re.I))
-            if curriculum:
+            recommend = recommendation_query(question) if not is_program else None
+            if recommend:
+                query = recommend
+                prompt += '\n' + self.recommendation_prompt
+            elif curriculum:
                 query = ''
             elif is_program:
                 # Matching official names does not require an LLM planning round.
@@ -301,7 +348,7 @@ class AI:
                     raise OffTopic()
                 query = str(plan.get('query', ''))[:150]
             if query:
-                terms = [query]
+                terms = recommendation_terms(question) if recommend else [query]
                 urls = ['https://bmstu.ru/bachelor/majors?search=' + quote(w) for w in terms]
             else:
                 urls = ['https://bmstu.ru/faculties-and-branches']
@@ -323,7 +370,12 @@ class AI:
                 async def fetch(u):
                     started = time.monotonic()
                     try:
-                        result = await self.page(client, u)
+                        if recommend:
+                            # A slow catalog/card must not consume the whole answer budget.
+                            budget = min(7.0, max(0.1, self.deadline - time.monotonic() - 6.0))
+                            result = await asyncio.wait_for(self.page(client, u), timeout=budget)
+                        else:
+                            result = await self.page(client, u)
                         self.trace.append({'stage': 'fetch', 'path': urlsplit(u).hostname + urlsplit(u).path,
                             'seconds': round(time.monotonic()-started, 2), 'status': 'ok'})
                         return result
@@ -334,12 +386,23 @@ class AI:
                 results = await asyncio.gather(*(fetch(u) for u in urls), return_exceptions=True)
                 visited.update(urls)
                 pages.extend(r for r in results if isinstance(r, dict))
+                if recommend and any(p.get('has_description') for p in pages):
+                    break
                 if describing and any(p.get('has_description') for p in pages):
                     break
                 if curriculum and any(p.get('pdf') for p in pages):
                     break
                 programs = [item for p in pages for item in p.get('programs', [])]
                 selected = program_match(original_query, programs)
+                if recommend and step == 0:
+                    # Rank by all interests, not the first catalog's order.
+                    interests = recommendation_terms(question)
+                    ranked = sorted(programs, key=lambda p: sum(
+                        term in normalized(p['name']) for term in interests), reverse=True)
+                    candidates = list(dict.fromkeys(p['url'] for p in ranked if official(p['url'])))
+                    urls = candidates[:3]
+                    if not urls: break
+                    continue
                 if step == 0 and is_program and not selected and not re.search(r'\d', original_query):
                     # Server search may require literal spelling. Short stems retrieve
                     # candidates; full names are then compared locally, conservatively.
@@ -356,9 +419,11 @@ class AI:
                     return None
                 allowed = {u for p in pages for u in p['links'] if u not in visited}
                 if step == (2 if is_program else 4) or not allowed: break
-                if is_program and selected and selected['url'] not in visited:
+                if selected and selected['url'] not in visited:
                     urls = [selected['url']]
                     continue
+                if time.monotonic() + 6 >= self.deadline:
+                    break  # Reserve time for the final answer.
                 choice = await self.chat(client,
                     'Выбери до двух ссылок для ответа на вопрос из переданных links. '
                     'Для общего описания нужна карточка программы. Для часов, семестра и нагрузки '
@@ -373,36 +438,56 @@ class AI:
             if describing and not any(p.get('has_description') for p in pages):
                 self.reason = 'description_not_loaded'
                 return None
+            if recommend:
+                pages = [p for p in pages if p.get('has_description')]
+                if not pages:
+                    self.reason = 'recommendation_sources_missing'
+                    return None
             if describing:
                 # Catalogs and other programs are irrelevant once the card is loaded.
                 pages = [p for p in pages if p.get('has_description')]
             sources = [{'id': str(i), 'url': p['url'], 'text': p['text']} for i, p in enumerate(pages)]
             fallback = self.program_fallback(pages) if describing else None
-            try:
-                result = await self.chat(client, prompt,
-                    {'question': question, 'today': datetime.now(timezone(timedelta(hours=3))).date().isoformat(),
-                     'knowledge': [] if describing else records[:100], 'sources': sources})
-            except (httpx.HTTPError, ValueError, KeyError, TypeError):
-                if fallback:
-                    self.reason = 'program_card_fallback'
+            payload = {'question': question,
+                       'today': datetime.now(timezone(timedelta(hours=3))).date().isoformat(),
+                       'knowledge': [] if describing else records[:100], 'sources': sources}
+            for attempt in range(2 if self.citation_prompt else 1):
+                if attempt and time.monotonic() + 2 >= self.deadline:
+                    self.reason = 'citation_retry_budget_exhausted'
                     return fallback
-                raise
-            if not isinstance(result, dict) or result.get('found') is not True:
-                self.reason = 'insufficient_evidence'
-                return fallback
-            text = result.get('answer')
-            ids = result.get('sources', [])
-            if not isinstance(text, str) or not text.strip() or len(text) > 10000: return fallback
-            if not isinstance(ids, list) or any(not isinstance(i, str) for i in ids): return fallback
-            by_id = {s['id']: s['url'] for s in sources}
-            if not ids or any(i not in by_id for i in ids):
-                self.reason = 'invalid_citations'
-                return fallback
-            if describing and not any(pages[int(i)].get('has_description') for i in ids):
-                return None
-            # URLs come from retrieval, never from model-generated text.
-            text = re.sub(r'https?://\S+', '', text).strip()
-            return text, list(dict.fromkeys(by_id[i] for i in ids))
+                try:
+                    result = await self.chat(client,
+                        (prompt if attempt == 0 else prompt + '\n' + self.citation_prompt)
+                        + '\n' + self.style_prompt, payload)
+                except (httpx.HTTPError, ValueError, KeyError, TypeError):
+                    if fallback:
+                        self.reason = 'program_card_fallback'
+                        return fallback
+                    raise
+                if not isinstance(result, dict) or result.get('found') is not True:
+                    self.reason = 'insufficient_evidence'
+                    return fallback
+                text = result.get('answer')
+                if not isinstance(text, str) or not text.strip() or len(text) > 10000:
+                    self.reason = 'invalid_answer'
+                    return fallback
+                ids = resolve_citations(result.get('sources'), sources)
+                if ids is None:
+                    self.reason = 'invalid_citations'
+                    self.trace.append({'stage': 'citations', 'status': 'invalid', 'attempt': attempt + 1})
+                    # Regenerate from the same retrieved evidence, not by attaching
+                    # arbitrary citations to the previous unsupported answer.
+                    continue
+                if describing and not any(pages[int(i)].get('has_description') for i in ids):
+                    return fallback
+                text = re.sub(r'https?://\S+', '', text).strip()
+                if not text:
+                    self.reason = 'invalid_answer'
+                    return fallback
+                self.reason = 'answered_after_citation_retry' if attempt else 'answered'
+                by_id = {source['id']: source['url'] for source in sources}
+                return text, list(dict.fromkeys(by_id[i] for i in ids))
+            return fallback
 
     def program_fallback(self, pages):
         if not self.fallback_template:

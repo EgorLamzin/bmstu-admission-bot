@@ -1,4 +1,5 @@
 """First runnable stage: menus, CSV answers, operator and action journal."""
+import asyncio
 import json
 import os
 import secrets
@@ -6,7 +7,7 @@ import hashlib
 import hmac
 import re
 from functools import wraps
-from audit import CURRENT_CASE
+from audit import CURRENT_CASE, CURRENT_CATEGORY, summarize
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -17,11 +18,13 @@ from telegram.error import TelegramError
 from core import Data, Journal, blocked
 from ai_search import AI, OffTopic
 from topics import clearly_off_topic
+from routing import faq_template, needs_preferences
+from processing import ChatProcessor
 
 ROOT = Path(__file__).resolve().parent
 load_dotenv(ROOT / '.env')
 DATA = Data(ROOT / 'data')
-AI_CLIENT = AI(topic_prompt=DATA.text(62), fallback_template=DATA.text(63))
+AI_CLIENT = AI(topic_prompt=DATA.text(62), fallback_template=DATA.text(63), citation_prompt=DATA.text(66), style_prompt=DATA.text(67), recommendation_prompt=DATA.text(74))
 JOURNAL = Journal(ROOT / 'runtime' / 'actions.jsonl')
 OPERATOR = int(os.getenv('OPERATOR_ID', '0'))
 PENDING = {}  # Chat IDs and question texts are held in memory only.
@@ -48,6 +51,7 @@ def audited(kind):
             if update.effective_chat.type != 'private':
                 return await handler(update, context)
             case = None
+            category = None
             if kind == 'callback':
                 action = update.callback_query.data
                 if not action.startswith(('up:', 'down:', 'escalate:')):
@@ -56,6 +60,7 @@ def audited(kind):
                     item = ANSWERS.get(action.split(':', 1)[1])
                     if item and item['chat'] == update.effective_chat.id:
                         case = item.get('case_id')
+                        category = item.get('category')
             if kind in ('message', 'reply'):
                 original = getattr(update.message, 'reply_to_message', None)
                 if update.effective_user.id == OPERATOR:
@@ -64,16 +69,17 @@ def audited(kind):
                     raw = update.message.text or ''
                     if not item and raw.startswith('/reply '):
                         item = PENDING.get(raw.split(maxsplit=2)[1])
-                    if item: case = item.get('case_id')
+                    if item:
+                        case = item.get('case_id')
+                        category = item.get('category')
                 if not case and not original:
                     case = context.user_data.pop('input_case_id', None)
             case = case or CURRENT_CASE.get() or secrets.token_hex(12)
             token = CURRENT_CASE.set(case)
+            category_token = CURRENT_CATEGORY.set(category if category else CURRENT_CATEGORY.get())
             try:
                 JOURNAL.record(kind + '_received')
                 result = await handler(update, context)
-                if kind == 'message' and context.user_data.get('mode') in ('points','program'):
-                    context.user_data['input_case_id'] = case
                 JOURNAL.record(kind + '_completed')
                 return result
             except Exception as exc:
@@ -81,6 +87,7 @@ def audited(kind):
                 raise
             finally:
                 CURRENT_CASE.reset(token)
+                CURRENT_CATEGORY.reset(category_token)
         return wrapped
     return decorate
 
@@ -108,7 +115,7 @@ def visit(user_id):
         save_stats()
 
 
-def report():
+def stats_report():
     value = lambda key: STATS.get(key, 0)
     def ratio(source):
         good, bad = value(source + '_up'), value(source + '_down')
@@ -122,6 +129,10 @@ def report():
                      bot_ratio=ratio('bot'), operator_ratio=ratio('operator'),
                      pending=value('operator_questions') - value('operator_answers'),
                      **counters)
+
+
+def report():
+    return DATA.text(64, **summarize(JOURNAL.path))
 
 
 def nav(back='menu'):
@@ -170,7 +181,7 @@ async def command(update, context):
         return
     chat = update.effective_chat.id
     name = update.message.text.split()[0].split('@')[0]
-    JOURNAL.record('command_' + name.lstrip('/') if name in ('/start','/menu','/complaint','/report','/myid') else 'unknown_command')
+    JOURNAL.record('command_' + name.lstrip('/') if name in ('/start','/menu','/complaint','/report','/stats','/myid') else 'unknown_command')
     if name in ('/start', '/menu', '/complaint'):
         visit(update.effective_user.id)
     if name == '/myid':
@@ -185,30 +196,45 @@ async def command(update, context):
         context.user_data['mode'] = 'complaint'
         context.user_data['input_case_id'] = JOURNAL.case_id
         await template(context, chat, 26)
-    elif name == '/report':
+    elif name in ('/report', '/stats'):
         if update.effective_user.id != OPERATOR:
             await send(context, chat, DATA.text(35))
             return
-        await send(context, chat, report())
+        try:
+            text = report() if name == '/report' else stats_report()
+        except (ValueError, OSError):
+            text = DATA.text(65)
+        await send(context, chat, text)
 
 
-async def answer(context, chat, question, text, source, learn_on_like=False):
+def answer_back(question):
+    if question.startswith('Информация о программе: '):
+        return 'back:program'
+    if question.startswith('Проходные баллы по программе: '):
+        return 'back:points'
+    return 'back:question'
+
+
+async def answer(context, chat, question, text, source, learn_on_like=False, back=None):
     key = secrets.token_hex(6)
     ANSWERS[key] = {'chat': chat, 'question': question, 'source': source, 'voted': False,
-                    'answer': text, 'learn_on_like': learn_on_like, 'case_id': JOURNAL.case_id}
+                    'answer': text, 'back': back or answer_back(question), 'learn_on_like': learn_on_like, 'case_id': JOURNAL.case_id, 'category':CURRENT_CATEGORY.get()}
     if len(ANSWERS) > 1000:
         del ANSWERS[next(iter(ANSWERS))]
     await send(context, chat, text, Markup([
-        [Button('👍', callback_data=f'up:{key}'), Button('👎', callback_data=f'down:{key}')], nav()]))
+        [Button('👍', callback_data=f'up:{key}'), Button('👎', callback_data=f'down:{key}')], nav(ANSWERS[key]['back'])]))
     JOURNAL.record('answer_delivered_' + source)
 
 
-async def handoff(context, chat, question, complaint=False):
+async def handoff(context, chat, question, complaint=False, back=None):
+    back = back or ('back:complaint' if complaint else answer_back(question))
     if not OPERATOR:
-        await send(context, chat, DATA.text(37), Markup([nav()]))
+        JOURNAL.record('handoff_unavailable')
+        await send(context, chat, DATA.text(37), Markup([nav(back)]))
         return
     if len(PENDING) >= 1000:
-        await send(context, chat, DATA.text(38), Markup([nav()]))
+        JOURNAL.record('handoff_unavailable')
+        await send(context, chat, DATA.text(38), Markup([nav(back)]))
         return
     key = secrets.token_hex(6)
     try:
@@ -216,13 +242,14 @@ async def handoff(context, chat, question, complaint=False):
             DATA.text(39, kind='Жалоба' if complaint else 'Вопрос', ticket=key, question=question))
     except TelegramError:
         JOURNAL.record('operator_delivery_failed')
-        await send(context, chat, DATA.text(40), Markup([nav()]))
+        await send(context, chat, DATA.text(40), Markup([nav(back)]))
         return
-    PENDING[key] = {'case_id': JOURNAL.case_id, 'chat': chat, 'question': question, 'complaint': complaint,
+    JOURNAL.record('handoff_succeeded')
+    PENDING[key] = {'case_id': JOURNAL.case_id, 'category':CURRENT_CATEGORY.get(), 'chat': chat, 'question': question, 'complaint': complaint, 'back': back,
                     'operator_messages': [m.message_id for m in sent], 'delivered': False}
     if not complaint:
         count('operator_questions')
-    await template(context, chat, 33 if complaint else 28)
+    await template(context, chat, 33 if complaint else 28, Markup([nav(back)]))
     return True
 
 
@@ -256,9 +283,10 @@ async def reply(update, context):
     item = PENDING[key]
     if not item.get('delivered'):
         if item['complaint']:
-            await send(context, item['chat'], text, Markup([nav()]))
+            await send(context, item['chat'], text, Markup([nav(item.get('back', 'back:complaint'))]))
         else:
-            await answer(context, item['chat'], item['question'], text, 'operator')
+            await answer(context, item['chat'], item['question'], text, 'operator',
+                         back=item.get('back', answer_back(item['question'])))
         item['delivered'] = True
         item['answer'] = text
         count('complaint_answers' if item['complaint'] else 'operator_answers')
@@ -294,13 +322,15 @@ async def callback(update, context):
         if number not in {*range(3, 20), 23, 24}:
             return
         count('appeals')
+        JOURNAL.classify('menu')
         context.user_data['mode'] = 'question'
         await template(context, chat, number, Markup([nav('back_faculties' if 7 <= number <= 19 else 'menu')]))
-    elif action.startswith('ask:'):
+    elif action.startswith(('ask:', 'back:')):
         mode = action.split(':')[1]
         prompts = {'points': 2, 'program': 20, 'question': 25, 'complaint': 26, 'operator': 27}
         if mode in prompts:
-            count('appeals')
+            if action.startswith('ask:'):
+                count('appeals')
             context.user_data['mode'] = mode
             context.user_data['input_case_id'] = JOURNAL.case_id
             await template(context, chat, prompts[mode], no_buttons=mode in ('points', 'program'))
@@ -308,13 +338,14 @@ async def callback(update, context):
         kind, key = action.split(':')
         item = ANSWERS.get(key)
         if not item or item['chat'] != chat:
-            await send(context, chat, DATA.text(45), Markup([nav()]))
+            await send(context, chat, DATA.text(45), Markup([[Button('Открыть меню', callback_data='menu')]]))
             return
         if kind == 'escalate':
             if item['source'] == 'operator':
                 return
             if not item.get('escalated'):
-                item['escalated'] = bool(await handoff(context, chat, item['question']))
+                item['escalated'] = bool(await handoff(context, chat, item['question'],
+                    back=item.get('back', answer_back(item['question']))))
             return
         if item['voted']:
             return
@@ -332,21 +363,21 @@ async def callback(update, context):
                 await send(context, chat, DATA.text(61))
                 return
         # Edit only the clicked answer; keep its navigation buttons.
-        await query.edit_message_reply_markup(reply_markup=Markup([nav()]))
+        await query.edit_message_reply_markup(reply_markup=Markup([nav(item.get('back', answer_back(item['question'])))]))
         item['voted'] = True
         count(item['source'] + '_' + kind)
         if kind == 'up':
-            await template(context, chat, 31)
-            await menu(context, chat)
+            await template(context, chat, 31, Markup([nav(item.get('back', answer_back(item['question'])))]))
         else:
-            rows = [[Button('Переформулировать вопрос', callback_data='ask:question')]]
+            rows = [[Button('Переформулировать вопрос', callback_data=item.get('back', answer_back(item['question'])))]]
             if item['source'] != 'operator':
                 rows.append([Button('Передать вопрос оператору', callback_data=f'escalate:{key}')])
-            rows.append(nav())
+            rows.append(nav(item.get('back', answer_back(item['question']))))
             await template(context, chat, 54 if item['source'] == 'operator' else 32, Markup(rows))
 
 
 async def reject_off_topic(context, chat):
+    JOURNAL.classify('other')
     JOURNAL.record('off_topic_rejected')
     await send(context, chat, DATA.text(29))
     await menu(context, chat)
@@ -354,7 +385,7 @@ async def reject_off_topic(context, chat):
 
 async def ai_or_operator(context, chat, question):
     if os.getenv('GIGACHAT_CREDENTIALS'):
-        await send(context, chat, DATA.text(55))
+        await send(context, chat, DATA.text(73))
         try:
             JOURNAL.record('ai_search_started')
             prompt = DATA.text(57) + '\n' + DATA.text(60)
@@ -362,6 +393,10 @@ async def ai_or_operator(context, chat, question):
                 prompt += '\n' + DATA.text(59)
             result = await AI_CLIENT.answer(question, DATA.records, prompt)
             JOURNAL.record('ai_search_found' if result else 'ai_search_no_answer')
+        except (asyncio.TimeoutError, TimeoutError):
+            JOURNAL.record('ai_search_timeout')
+            await send(context, chat, DATA.text(72))
+            return await handoff(context, chat, question)
         except OffTopic:
             await reject_off_topic(context, chat)
             return True
@@ -391,14 +426,18 @@ async def message(update, context):
     chat, text = update.effective_chat.id, update.message.text
     JOURNAL.record('incoming_message')
     mode = context.user_data.get('mode', 'question')
-    if not text or len(text) > 3000 or blocked(text):
+    context.user_data['last_input_mode'] = mode
+    if not text or not text.strip() or len(text) > 3000 or blocked(text):
+        JOURNAL.classify('other')
+        JOURNAL.record('input_rejected')
         await send(context, chat, DATA.text(46),
-                   None if mode in ('points', 'program') else Markup([nav()]))
+                   None if mode in ('points', 'program') else Markup([nav('back:' + mode if mode in ('question', 'operator', 'complaint') else 'back:question')]))
         return
     count('appeals')
     if mode != 'complaint' and clearly_off_topic(text):
         await reject_off_topic(context, chat)
         return
+    JOURNAL.classify(mode if mode in ('complaint', 'operator') else 'bot')
     if mode in ('points', 'program'):
         # Reuse an explicit learned answer; unrelated facts/scores still do not
         # replace a program description.
@@ -418,14 +457,26 @@ async def message(update, context):
     if mode in ('operator', 'complaint'):
         if mode == 'complaint':
             count('complaints')
-        await handoff(context, chat, text, complaint=mode == 'complaint')
+        await handoff(context, chat, text, complaint=mode == 'complaint', back='back:' + mode)
         return
+    if mode == 'advice':
+        text = 'Помоги выбрать направление по интересам: ' + text
     found = DATA.exact_answer(text)
     if found:
         await answer(context, chat, text, found, 'bot')
         count('knowledge_answers')
     else:
-        await ai_or_operator(context, chat, text)
+        template_id = faq_template(text)
+        if template_id:
+            await answer(context, chat, text, DATA.text(template_id), 'bot')
+            count('knowledge_answers')
+        elif needs_preferences(text):
+            context.user_data['mode'] = 'advice'
+            context.user_data['input_case_id'] = JOURNAL.case_id
+            JOURNAL.record('preferences_requested')
+            await send(context, chat, DATA.text(70), Markup([nav('back:question')]))
+        else:
+            await ai_or_operator(context, chat, text)
 
 
 async def init(app):
@@ -438,7 +489,9 @@ async def error(update, context):
     JOURNAL.record('handler_error_' + type(context.error).__name__)
     if update and update.effective_chat:
         try:
-            await send(context, update.effective_chat.id, DATA.text(48), Markup([nav()]))
+            mode = context.user_data.get('last_input_mode', 'question')
+            back = 'back:' + mode if mode in ('question','program','points','operator','complaint') else 'back:question'
+            await send(context, update.effective_chat.id, DATA.text(48), Markup([nav(back)]))
         except TelegramError:
             pass
 
@@ -447,8 +500,8 @@ def main():
     token = os.getenv('TELEGRAM_BOT_TOKEN')
     if not token:
         raise SystemExit('Заполните TELEGRAM_BOT_TOKEN в .env. Инструкция — в README.md.')
-    app = Application.builder().token(token).concurrent_updates(False).post_init(init).build()
-    app.add_handler(CommandHandler(['start', 'menu', 'complaint', 'report', 'myid'], command))
+    app = Application.builder().token(token).concurrent_updates(ChatProcessor()).post_init(init).build()
+    app.add_handler(CommandHandler(['start', 'menu', 'complaint', 'report', 'stats', 'myid'], command))
     app.add_handler(CommandHandler('reply', reply))
     app.add_handler(CallbackQueryHandler(callback))
     app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, message))

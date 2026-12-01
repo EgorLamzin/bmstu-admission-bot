@@ -201,7 +201,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         await bot.callback(self.update(action='menu'), self.context)
         self.assertEqual(bot.STATS['appeals'], 1)
         self.assertEqual(bot.STATS['template_answers'], 1)
-        report = bot.report()
+        report = bot.stats_report()
         for number in range(1, 13):
             self.assertTrue(any(line.startswith(str(number) + '.') for line in report.splitlines()))
         self.assertIn('5. Ответы, найденные ботом на сайте: 0', report)
@@ -335,3 +335,183 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             await bot.message(self.update(question), self.context)
             ai.assert_awaited_once()
         self.assertTrue(bot.PENDING)
+
+    async def test_report_counts_five_categories_not_navigation_or_votes(self):
+        from audit import summarize
+        await bot.command(self.update('/start'), self.context)
+        await bot.callback(self.update(action='faculties'), self.context)
+        await bot.callback(self.update(action='menu'), self.context)
+        self.assertEqual(summarize(bot.JOURNAL.path)['total'], 0)
+        await bot.callback(self.update(action='tpl:3'), self.context)
+        await bot.callback(self.update(action='ask:question'), self.context)
+        await bot.message(self.update('Как подать документы из другого города?'), self.context)
+        # Reply and rating belong to the bot question even after escalation.
+        await bot.message(self.update('Подайте документы онлайн.', user=456, reply_to=701), self.context)
+        key=next(iter(bot.ANSWERS))
+        await bot.callback(self.update(action='up:'+key), self.context)
+        for mode, text in [('operator','Как поступить после колледжа?'), ('complaint','Ошибка в меню')]:
+            await bot.callback(self.update(action='ask:'+mode), self.context)
+            await bot.message(self.update(text), self.context)
+        await bot.callback(self.update(action='ask:question'), self.context)
+        await bot.message(self.update('напиши алгоритм бинарного поиска'), self.context)
+        summary=summarize(bot.JOURNAL.path)
+        self.assertEqual(summary['total'],5)
+        for category in ('menu','bot','operator','complaint','other'):
+            self.assertEqual(summary[category],1)
+        self.assertEqual(summary['handed'],3)
+        self.assertEqual(summary['answered'],2)
+        self.assertEqual(summary['rejected'],1)
+        # Separate stats cannot affect the journal report.
+        bot.STATS['appeals']=9999
+        self.assertEqual(summarize(bot.JOURNAL.path)['total'],5)
+        for cmd in ('/report','/stats'):
+            await bot.command(self.update(cmd), self.context)
+            self.assertEqual(self.context.bot.send_message.call_args.args[1], bot.DATA.text(35))
+            await bot.command(self.update(cmd,user=456), self.context)
+        self.assertEqual(summarize(bot.JOURNAL.path)['total'],5)
+
+    async def test_bad_program_input_and_retry_are_distinct_cases(self):
+        from audit import summarize
+        await bot.callback(self.update(action='ask:program'),self.context)
+        await bot.message(self.update('   '),self.context)
+        await bot.message(self.update('Прикладная математика'),self.context)
+        summary=summarize(bot.JOURNAL.path)
+        self.assertEqual(summary['other'],1)
+        self.assertEqual(summary['bot'],1)
+        self.assertEqual(summary['total'],2)
+
+    async def test_fast_faq_does_not_call_ai_or_operator(self):
+        for query in ('чему учат на бмт','как поступить по бви'):
+            self.context.user_data['mode']='question'
+            with patch.object(bot.AI_CLIENT,'answer',new=AsyncMock()) as ai:
+                await bot.message(self.update(query),self.context)
+                ai.assert_not_awaited()
+            self.assertFalse(bot.PENDING)
+        self.assertEqual(bot.STATS['knowledge_answers'],2)
+
+    async def test_advice_clarification_keeps_case_and_uses_preferences(self):
+        from audit import summarize
+        await bot.message(self.update('какое направление лучше'),self.context)
+        self.assertFalse(bot.PENDING)
+        self.assertEqual(self.context.user_data['mode'],'advice')
+        with patch.dict(bot.os.environ,{'GIGACHAT_CREDENTIALS':'test'}),patch.object(bot.AI_CLIENT,'answer',new=AsyncMock(return_value=('Совет',['https://bmstu.ru']))) as ai:
+            await bot.message(self.update('математика и физика'),self.context)
+        self.assertIn('Помоги выбрать направление',ai.call_args.args[0])
+        self.assertEqual(summarize(bot.JOURNAL.path)['total'],1)
+
+    async def test_timeout_notice_before_handoff(self):
+        with patch.dict(bot.os.environ,{'GIGACHAT_CREDENTIALS':'test'}),patch.object(bot.AI_CLIENT,'answer',new=AsyncMock(side_effect=bot.asyncio.TimeoutError)):
+            await bot.message(self.update('Какие документы нужны для поступления после колледжа?'),self.context)
+        texts=[c.args[1] for c in self.context.bot.send_message.call_args_list]
+        self.assertIn(bot.DATA.text(72),texts)
+        self.assertTrue(bot.PENDING)
+
+    async def test_jur_department_and_faculty_use_existing_template(self):
+        with patch.object(bot.AI_CLIENT, 'answer', new=AsyncMock()) as ai:
+            for question in ['Чему учат на кафедре юр', 'Чему учат на факультете ЮР']:
+                await bot.message(self.update(question), self.context)
+        ai.assert_not_awaited()
+        self.assertFalse(bot.PENDING)
+        self.assertEqual(bot.STATS['knowledge_answers'], 2)
+        self.assertTrue(any('Безопасность в цифровом мире' in call.args[1]
+                            for call in self.context.bot.send_message.call_args_list))
+
+    async def test_search_notice_has_no_deadline_promise(self):
+        with patch.dict(bot.os.environ, {'GIGACHAT_CREDENTIALS':'test'}), patch.object(
+                bot.AI_CLIENT, 'answer', new=AsyncMock(return_value=('Ответ', ['https://bmstu.ru']))):
+            await bot.message(self.update('На какое направление лучше идти если я люблю математику и информатику'), self.context)
+        self.assertEqual(self.context.bot.send_message.call_args_list[0].args[1],
+                         'Ищу информацию. Пожалуйста, подождите.')
+        self.assertFalse(bot.PENDING)
+
+    async def test_back_from_other_question_returns_to_input(self):
+        await bot.callback(self.update(action='ask:question'), self.context)
+        row = bot.DATA.records[0]
+        await bot.message(self.update(row['Вопрос']), self.context)
+        markup = self.context.bot.send_message.call_args.kwargs['reply_markup']
+        self.assertEqual(markup.inline_keyboard[-1][0].callback_data, 'back:question')
+        self.assertEqual(markup.inline_keyboard[-1][1].callback_data, 'menu')
+        before = bot.STATS['appeals']
+        await bot.callback(self.update(action='back:question'), self.context)
+        self.assertEqual(self.context.user_data['mode'], 'question')
+        self.assertEqual(self.context.bot.send_message.call_args.args[1], bot.DATA.text(25))
+        self.assertEqual(bot.STATS['appeals'], before)
+        await bot.message(self.update(row['Вопрос']), self.context)
+        self.assertFalse(bot.PENDING)
+
+    async def test_answer_back_survives_vote_and_later_menu(self):
+        for question, destination, mode, prompt in [
+            ('Вопрос', 'back:question', 'question', 25),
+            ('Информация о программе: математика', 'back:program', 'program', 20),
+            ('Проходные баллы по программе: математика', 'back:points', 'points', 2),
+        ]:
+            await bot.answer(self.context, 123, question, 'Ответ', 'operator')
+            key = list(bot.ANSWERS)[-1]
+            await bot.callback(self.update(action='menu'), self.context)
+            update = self.update(action=f'down:{key}')
+            await bot.callback(update, self.context)
+            keyboard = update.callback_query.edit_message_reply_markup.call_args.kwargs['reply_markup']
+            self.assertEqual(keyboard.inline_keyboard[0][0].callback_data, destination)
+            await bot.callback(self.update(action=destination), self.context)
+            self.assertEqual(self.context.user_data['mode'], mode)
+            text = self.context.bot.send_message.call_args.args[1]
+            self.assertEqual(text.rstrip(':'), bot.DATA.text(prompt).rstrip(':'))
+            if mode != 'question':
+                self.assertIsNone(self.context.bot.send_message.call_args.kwargs['reply_markup'])
+
+    async def test_all_handoff_origins_survive_operator_reply(self):
+        for mode, text, destination in [
+            ('operator', 'Вопрос оператору', 'back:operator'),
+            ('complaint', 'Жалоба на работу', 'back:complaint'),
+            ('question', 'Редкий вопрос о поступлении', 'back:question'),
+            ('program', 'Неизвестная программа', 'back:program'),
+            ('points', 'Неизвестная программа', 'back:points'),
+        ]:
+            with self.subTest(mode=mode):
+                await bot.callback(self.update(action='ask:' + mode), self.context)
+                await bot.message(self.update(text), self.context)
+                pending_key = list(bot.PENDING)[-1]
+                self.assertEqual(bot.PENDING[pending_key]['back'], destination)
+                markup = self.context.bot.send_message.call_args.kwargs['reply_markup']
+                self.assertEqual(markup.inline_keyboard[-1][0].callback_data, destination)
+                # Move elsewhere before reply; origin must belong to the ticket.
+                await bot.callback(self.update(action='menu'), self.context)
+                await bot.reply(self.update(f'/reply {pending_key} Ответ оператора', user=456), self.context)
+                markup = self.context.bot.send_message.call_args.kwargs['reply_markup']
+                self.assertEqual(markup.inline_keyboard[-1][0].callback_data, destination)
+                await bot.callback(self.update(action=destination), self.context)
+                self.assertEqual(self.context.user_data['mode'], mode)
+
+    async def test_handoff_errors_keep_operator_and_complaint_input(self):
+        for mode in ('operator', 'complaint'):
+            await bot.callback(self.update(action='ask:' + mode), self.context)
+            with patch.object(bot, 'OPERATOR', 0):
+                await bot.message(self.update('Вопрос или жалоба'), self.context)
+            markup = self.context.bot.send_message.call_args.kwargs['reply_markup']
+            self.assertEqual(markup.inline_keyboard[-1][0].callback_data, 'back:' + mode)
+        self.context.bot.send_message.side_effect = [Forbidden('blocked'), NS(message_id=701)]
+        await bot.handoff(self.context, 123, 'Вопрос', back='back:operator')
+        markup = self.context.bot.send_message.call_args.kwargs['reply_markup']
+        self.assertEqual(markup.inline_keyboard[-1][0].callback_data, 'back:operator')
+        self.context.bot.send_message.side_effect = None
+        with patch.object(bot, 'PENDING', {str(i): {} for i in range(1000)}):
+            await bot.handoff(self.context, 123, 'Жалоба', complaint=True)
+        markup = self.context.bot.send_message.call_args.kwargs['reply_markup']
+        self.assertEqual(markup.inline_keyboard[-1][0].callback_data, 'back:complaint')
+
+    async def test_operator_votes_preserve_operator_input(self):
+        for vote in ('up', 'down'):
+            await bot.answer(self.context, 123, 'Вопрос', 'Ответ', 'operator', back='back:operator')
+            key = list(bot.ANSWERS)[-1]
+            update = self.update(action=f'{vote}:{key}')
+            await bot.callback(update, self.context)
+            markup = update.callback_query.edit_message_reply_markup.call_args.kwargs['reply_markup']
+            self.assertEqual(markup.inline_keyboard[0][0].callback_data, 'back:operator')
+            markup = self.context.bot.send_message.call_args.kwargs['reply_markup']
+            self.assertEqual(markup.inline_keyboard[-1][0].callback_data, 'back:operator')
+
+    async def test_escalation_keeps_original_program_input(self):
+        await bot.answer(self.context, 123, 'Информация о программе: математика', 'Ответ', 'bot')
+        key = list(bot.ANSWERS)[-1]
+        await bot.callback(self.update(action=f'escalate:{key}'), self.context)
+        self.assertEqual(next(iter(bot.PENDING.values()))['back'], 'back:program')

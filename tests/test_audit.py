@@ -50,3 +50,24 @@ class AuditTests(unittest.TestCase):
         journal=Journal(self.path)
         with self.path.open('a') as f: f.write('\n')
         with self.assertRaises(ValueError): journal.record('next')
+
+    def test_v2_continues_and_categories_are_hash_protected(self):
+        from audit import CURRENT_CATEGORY, summarize
+        row={'version':2,'sequence':1,'case_id':'old','activity':'incoming_message',
+             'timestamp':'2026-01-01T00:00:00+00:00','prev_hash':ZERO}
+        self.path.write_text(json.dumps(dict(row,hash=digest(row)))+'\n')
+        original=self.path.read_bytes()
+        journal=Journal(self.path)
+        token=CURRENT_CASE.set('new'); cat=CURRENT_CATEGORY.set(None)
+        try:
+            journal.classify('bot')
+            journal.record('handoff_succeeded')
+            journal.record('handoff_succeeded')
+            journal.record('answer_delivered_operator')
+        finally:
+            CURRENT_CASE.reset(token); CURRENT_CATEGORY.reset(cat)
+        self.assertTrue(self.path.read_bytes().startswith(original))
+        summary=summarize(self.path)
+        self.assertEqual((summary['total'],summary['handed'],summary['answered'],summary['legacy_events']),(1,1,1,1))
+        self.path.write_text(self.path.read_text().replace('"category": "bot"','"category": "menu"'))
+        with self.assertRaises(ValueError): summarize(self.path)

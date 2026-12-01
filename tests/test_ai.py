@@ -198,3 +198,49 @@ class AITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fetch.await_count, 1)
         self.assertEqual(fetch.call_args.args[1], url)
         self.assertEqual(result[1], [url])
+
+    def test_citation_formats_only_resolve_retrieved_sources(self):
+        from ai_search import resolve_citations
+        sources=[{'id':'0','url':'https://bmstu.ru/card'}]
+        for ids in ([0], ['0'], ['https://bmstu.ru/card'], [' 0 ',0]):
+            self.assertEqual(resolve_citations(ids,sources),['0'])
+        for ids in ([],None,['99'],[True],[0.0],['https://evil.test'],['0','99']):
+            self.assertIsNone(resolve_citations(ids,sources))
+
+    async def test_military_question_repairs_citations_without_refetching(self):
+        url='https://mirror.bmstu.ru/bachelor/majors/biznes-informatika-380305'
+        ai=AI(citation_prompt='Regenerate with valid citations')
+        page={'url':url,'text':'{"additional":{"name":"Бизнес-информатика","military":true}}','links':{}}
+        with patch.object(ai,'page',new=AsyncMock(return_value=page)) as fetch, patch.object(ai,'chat',new=AsyncMock(side_effect=[
+            {'query':'Бизнес-информатика'},
+            {'found':True,'answer':'Есть военная подготовка.','sources':['99']},
+            {'found':True,'answer':'На карточке направления указана военная подготовка.','sources':['0']}
+        ])) as chat:
+            result=await ai._answer('Есть ли на направлении бизнес информатика военная кафедра?',[],'prompt')
+        self.assertEqual(result[1],[url])
+        self.assertEqual(fetch.await_count,1)
+        self.assertEqual(chat.await_count,3)
+        self.assertEqual(ai.reason,'answered_after_citation_retry')
+        self.assertEqual(chat.call_args_list[-1].args[2],chat.call_args_list[-2].args[2])
+
+    async def test_repair_is_bounded_and_still_rejects_unknown_sources(self):
+        ai=AI(citation_prompt='Repair')
+        with patch.object(ai,'page',new=AsyncMock(return_value={'url':'https://bmstu.ru','text':'data','links':{}})), patch.object(ai,'chat',new=AsyncMock(side_effect=[
+            {'query':''}, {'found':True,'answer':'answer','sources':[]},
+            {'found':True,'answer':'answer','sources':['99']}
+        ])) as chat:
+            self.assertIsNone(await ai._answer('question',[],'prompt'))
+        self.assertEqual(chat.await_count,3)
+        self.assertEqual(ai.reason,'invalid_citations')
+
+    async def test_applicant_style_sent_on_first_answer_and_citation_retry(self):
+        style='Отвечай абитуриенту без технических полей.'
+        ai=AI(citation_prompt='Repair citations',style_prompt=style)
+        with patch.object(ai,'page',new=AsyncMock(return_value={'url':'https://bmstu.ru/card','text':'data','links':{}})), patch.object(ai,'chat',new=AsyncMock(side_effect=[
+            {'query':''}, {'found':True,'answer':'Да.','sources':[]},
+            {'found':True,'answer':'Да, есть военная подготовка.','sources':['0']}
+        ])) as chat:
+            result=await ai._answer('Есть ли военная подготовка?',[],'Grounded answer')
+        self.assertEqual(result[0],'Да, есть военная подготовка.')
+        self.assertTrue(chat.call_args_list[1].args[1].endswith(style))
+        self.assertTrue(chat.call_args_list[2].args[1].endswith(style))
