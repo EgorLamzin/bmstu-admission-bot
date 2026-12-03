@@ -128,7 +128,7 @@ runtime/operator_state.key — ключ. Вместе они нужны для �
 .\.venv\Scripts\python.exe -m unittest discover -s tests -q
 .\.venv\Scripts\python.exe verify_logs.py
 .\.venv\Scripts\python.exe demo_hash_chain.py
-.\.venv\Scripts\python.exe analyze_logs.py runtime/actions.jsonl --output docs/analysis
+.\.venv\Scripts\python.exe analyze_logs.py runtime/actions.jsonl --output data/analysis
 .\.venv\Scripts\python.exe package_project.py
 ```
 
@@ -137,7 +137,7 @@ runtime/operator_state.key — ключ. Вместе они нужны для �
 Для диагностики поиска есть diagnose_search.py; runtime/last_ai_search.json
 содержит последнюю причину и этапы без текста вопроса и секретов.
 
-docs/report.md — итоговый отчёт и ограничения; docs/analysis — CSV и анализ;
+docs/report.md — итоговый отчёт и ограничения; data/analysis — CSV и анализ;
 docs/prompt_log.md — восстановленный журнал работы с ИИ; docs/Правки.docx —
 изменения, выполненные с ИИ, а не ручные правки студента.
 ТЗ и функциональное описание находятся в docs; схема — docs/bot_workflow.png.

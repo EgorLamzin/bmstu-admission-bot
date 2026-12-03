@@ -24,6 +24,33 @@ from routing import recommendation_query, recommendation_terms
 SEARCH_TIMEOUT = 12.0
 
 
+def parse_model_json(text):
+    """Accept one JSON object, optionally fenced or preceded by an explanation.
+
+    Never repair quotes or invent missing fields: malformed output is retried.
+    """
+    if not isinstance(text, str):
+        raise ValueError('model_content_not_text')
+    text = text.strip().lstrip('\ufeff')
+    text = re.sub(r'^```(?:json)?\s*|\s*```$', '', text, flags=re.I).strip()
+    try:
+        value = json.loads(text)
+    except json.JSONDecodeError:
+        start = text.find('{')
+        if start < 0 or text.startswith(('[', '"')):
+            raise ValueError('model_json_invalid') from None
+        try:
+            value, end = json.JSONDecoder().raw_decode(text, start)
+        except json.JSONDecodeError:
+            raise ValueError('model_json_invalid') from None
+        # Do not silently select one object from multiple answers.
+        if any(c in text[end:] for c in '{}[]'):
+            raise ValueError('model_json_ambiguous')
+    if not isinstance(value, dict):
+        raise ValueError('model_json_not_object')
+    return value
+
+
 def tls_context():
     context = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     if os.getenv('GIGACHAT_CA_BUNDLE'):
@@ -127,7 +154,11 @@ class AI:
 
     async def chat(self, client, system, payload):
         started = time.monotonic()
-        for attempt in range(2):
+        format_retry = False
+        auth_retry = False
+        messages = [{'role': 'system', 'content': system},
+                    {'role': 'user', 'content': json.dumps(payload, ensure_ascii=False)}]
+        for attempt in range(3):
             if time.time() >= self.expires:
                 r = await client.post('https://ngw.devices.sberbank.ru:9443/api/v2/oauth',
                     headers={'Authorization': 'Basic ' + os.environ['GIGACHAT_CREDENTIALS'],
@@ -140,16 +171,31 @@ class AI:
                 headers={'Authorization': 'Bearer ' + self.token},
                 json={'model': os.getenv('GIGACHAT_MODEL', 'GigaChat-3-Ultra'),
                       'temperature': 0.1, 'max_tokens': 1600,
-                      'messages': [{'role': 'system', 'content': system},
-                                   {'role': 'user', 'content': json.dumps(payload, ensure_ascii=False)}]})
-            if r.status_code == 401 and attempt == 0:
+                      'messages': messages})
+            if r.status_code == 401 and not auth_retry:
+                auth_retry = True
                 self.expires = 0
                 continue
             r.raise_for_status()
-            text = r.json()['choices'][0]['message']['content'].strip()
-            text = re.sub(r'^```(?:json)?\s*|\s*```$', '', text)
-            parsed = json.loads(text)
-            self.trace.append({'stage': 'model', 'seconds': round(time.monotonic()-started, 2)})
+            try:
+                envelope = r.json()
+                text = envelope['choices'][0]['message']['content']
+                parsed = parse_model_json(text)
+            except (ValueError, KeyError, IndexError, TypeError):
+                self.trace.append({'stage': 'model', 'status': 'invalid_json',
+                    'seconds': round(time.monotonic() - started, 2)})
+                if format_retry:
+                    raise ValueError('model_json_invalid_after_retry') from None
+                if time.monotonic() + 2 >= getattr(self, 'deadline', float('inf')):
+                    raise ValueError('model_json_retry_budget_exhausted') from None
+                format_retry = True
+                messages[0] = {'role': 'system', 'content': system +
+                    '\nВерни только один корректный JSON-объект по заданной схеме. '
+                    'Без Markdown и пояснений вне JSON. Используй двойные кавычки, '
+                    'экранируй кавычки внутри строк. Не обрывай ответ.'}
+                continue
+            self.trace.append({'stage': 'model', 'status': 'ok',
+                'seconds': round(time.monotonic()-started, 2)})
             return parsed
         raise ValueError('authorization')
 

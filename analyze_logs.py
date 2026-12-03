@@ -64,5 +64,5 @@ def analyze(source, output):
 
 
 if __name__=='__main__':
-    parser=argparse.ArgumentParser();parser.add_argument('journal');parser.add_argument('--output',default='docs/analysis')
+    parser=argparse.ArgumentParser();parser.add_argument('journal');parser.add_argument('--output',default='data/analysis')
     args=parser.parse_args();print('Записей обработано:',analyze(args.journal,args.output))
