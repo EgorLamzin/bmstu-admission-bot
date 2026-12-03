@@ -16,9 +16,11 @@ from telegram import InlineKeyboardButton as Button, InlineKeyboardMarkup as Mar
 from telegram.ext import Application, CommandHandler, CallbackQueryHandler, MessageHandler, filters
 from telegram.error import TelegramError
 from core import Data, Journal, blocked
+from privacy import has_personal_data
 from ai_search import AI, OffTopic
 from topics import clearly_off_topic
 from routing import faq_template, needs_preferences
+from state_store import StateStore
 from processing import ChatProcessor
 
 ROOT = Path(__file__).resolve().parent
@@ -27,8 +29,8 @@ DATA = Data(ROOT / 'data')
 AI_CLIENT = AI(topic_prompt=DATA.text(62), fallback_template=DATA.text(63), citation_prompt=DATA.text(66), style_prompt=DATA.text(67), recommendation_prompt=DATA.text(74))
 JOURNAL = Journal(ROOT / 'runtime' / 'actions.jsonl')
 OPERATOR = int(os.getenv('OPERATOR_ID', '0'))
-PENDING = {}  # Chat IDs and question texts are held in memory only.
-ANSWERS = {}
+STATE_STORE = StateStore(ROOT / 'runtime')
+PENDING, ANSWERS = STATE_STORE.load()
 STATS_PATH = ROOT / 'runtime' / 'stats_v2.json'
 STATS = json.loads(STATS_PATH.read_text(encoding='utf-8')) if STATS_PATH.exists() else {}
 MENU = [
@@ -90,6 +92,10 @@ def audited(kind):
                 CURRENT_CATEGORY.reset(category_token)
         return wrapped
     return decorate
+
+
+def save_state():
+    STATE_STORE.save(PENDING, ANSWERS)
 
 
 def save_stats():
@@ -223,6 +229,7 @@ async def answer(context, chat, question, text, source, learn_on_like=False, bac
         del ANSWERS[next(iter(ANSWERS))]
     await send(context, chat, text, Markup([
         [Button('👍', callback_data=f'up:{key}'), Button('👎', callback_data=f'down:{key}')], nav(ANSWERS[key]['back'])]))
+    save_state()
     JOURNAL.record('answer_delivered_' + source)
 
 
@@ -237,16 +244,22 @@ async def handoff(context, chat, question, complaint=False, back=None):
         await send(context, chat, DATA.text(38), Markup([nav(back)]))
         return
     key = secrets.token_hex(6)
+    PENDING[key] = {'case_id': JOURNAL.case_id, 'category': CURRENT_CATEGORY.get(),
+                    'chat': chat, 'question': question, 'complaint': complaint, 'back': back,
+                    'operator_messages': [], 'delivered': False}
+    save_state()  # Ticket exists before the operator can receive it.
     try:
         sent = await send(context, OPERATOR,
             DATA.text(39, kind='Жалоба' if complaint else 'Вопрос', ticket=key, question=question))
     except TelegramError:
+        del PENDING[key]
+        save_state()
         JOURNAL.record('operator_delivery_failed')
         await send(context, chat, DATA.text(40), Markup([nav(back)]))
         return
     JOURNAL.record('handoff_succeeded')
-    PENDING[key] = {'case_id': JOURNAL.case_id, 'category':CURRENT_CATEGORY.get(), 'chat': chat, 'question': question, 'complaint': complaint, 'back': back,
-                    'operator_messages': [m.message_id for m in sent], 'delivered': False}
+    PENDING[key]['operator_messages'] = [m.message_id for m in sent]
+    save_state()
     if not complaint:
         count('operator_questions')
     await template(context, chat, 33 if complaint else 28, Markup([nav(back)]))
@@ -289,6 +302,7 @@ async def reply(update, context):
                          back=item.get('back', answer_back(item['question'])))
         item['delivered'] = True
         item['answer'] = text
+        save_state()
         count('complaint_answers' if item['complaint'] else 'operator_answers')
     if not item['complaint']:
         try:
@@ -299,6 +313,7 @@ async def reply(update, context):
             return
         JOURNAL.record('knowledge_updated')
     del PENDING[key]
+    save_state()
 
 
 @audited('callback')
@@ -346,6 +361,7 @@ async def callback(update, context):
             if not item.get('escalated'):
                 item['escalated'] = bool(await handoff(context, chat, item['question'],
                     back=item.get('back', answer_back(item['question']))))
+                save_state()
             return
         if item['voted']:
             return
@@ -365,6 +381,7 @@ async def callback(update, context):
         # Edit only the clicked answer; keep its navigation buttons.
         await query.edit_message_reply_markup(reply_markup=Markup([nav(item.get('back', answer_back(item['question'])))]))
         item['voted'] = True
+        save_state()
         count(item['source'] + '_' + kind)
         if kind == 'up':
             await template(context, chat, 31, Markup([nav(item.get('back', answer_back(item['question'])))]))
@@ -404,6 +421,9 @@ async def ai_or_operator(context, chat, question):
             # Never log requests, credentials, provider response bodies or user text.
             JOURNAL.record('ai_error_' + type(exc).__name__)
             result = None
+        if result and has_personal_data(result[0]):
+            JOURNAL.record('ai_answer_privacy_rejected')
+            result = None
         if result:
             text, sources = result
             await answer(context, chat, question,
@@ -411,6 +431,8 @@ async def ai_or_operator(context, chat, question):
             count('web_answers')
             return True
         await send(context, chat, DATA.text(58))
+    if not os.getenv('GIGACHAT_CREDENTIALS'):
+        JOURNAL.record('ai_unavailable')
     return await handoff(context, chat, question)
 
 
@@ -469,7 +491,7 @@ async def message(update, context):
         template_id = faq_template(text)
         if template_id:
             await answer(context, chat, text, DATA.text(template_id), 'bot')
-            count('knowledge_answers')
+            count('template_answers')
         elif needs_preferences(text):
             context.user_data['mode'] = 'advice'
             context.user_data['input_case_id'] = JOURNAL.case_id

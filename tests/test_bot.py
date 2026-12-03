@@ -19,6 +19,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
                         patch.object(bot, 'DATA', Data(root / 'data')),
                         patch.object(bot, 'STATS_PATH', root / 'stats.json'),
                         patch.object(bot, 'JOURNAL', Journal(root / 'actions.jsonl')),
+                        patch.object(bot, 'STATE_STORE', bot.StateStore(root / 'runtime')),
                         patch.object(bot, 'PENDING', {}), patch.object(bot, 'ANSWERS', {}),
                         patch.object(bot, 'OPERATOR', 456)]
         for p in self.patches:
@@ -383,11 +384,11 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
     async def test_fast_faq_does_not_call_ai_or_operator(self):
         for query in ('чему учат на бмт','как поступить по бви'):
             self.context.user_data['mode']='question'
-            with patch.object(bot.AI_CLIENT,'answer',new=AsyncMock()) as ai:
+            with patch.object(bot.AI_CLIENT,'answer',new=AsyncMock()) as ai, patch.object(bot.DATA,'exact_answer', return_value=None):
                 await bot.message(self.update(query),self.context)
                 ai.assert_not_awaited()
             self.assertFalse(bot.PENDING)
-        self.assertEqual(bot.STATS['knowledge_answers'],2)
+        self.assertEqual(bot.STATS['template_answers'],2)
 
     async def test_advice_clarification_keeps_case_and_uses_preferences(self):
         from audit import summarize
@@ -412,7 +413,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
                 await bot.message(self.update(question), self.context)
         ai.assert_not_awaited()
         self.assertFalse(bot.PENDING)
-        self.assertEqual(bot.STATS['knowledge_answers'], 2)
+        self.assertEqual(bot.STATS['template_answers'], 2)
         self.assertTrue(any('Безопасность в цифровом мире' in call.args[1]
                             for call in self.context.bot.send_message.call_args_list))
 
@@ -515,3 +516,49 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         key = list(bot.ANSWERS)[-1]
         await bot.callback(self.update(action=f'escalate:{key}'), self.context)
         self.assertEqual(next(iter(bot.PENDING.values()))['back'], 'back:program')
+
+    async def test_queue_and_reply_work_after_state_reload(self):
+        await bot.callback(self.update(action='ask:operator'), self.context)
+        await bot.message(self.update('Уточните правила поступления'), self.context)
+        pending, answers = bot.STATE_STORE.load()
+        with patch.object(bot,'PENDING',pending),patch.object(bot,'ANSWERS',answers):
+            await bot.reply(self.update('Ответ после перезапуска',user=456,reply_to=701),self.context)
+            self.assertFalse(bot.PENDING)
+            self.assertEqual(next(iter(bot.ANSWERS.values()))['back'],'back:operator')
+        pending, answers = bot.STATE_STORE.load()
+        self.assertFalse(pending)
+        self.assertTrue(answers)
+
+    async def test_vote_after_restart_learns_only_once(self):
+        await bot.answer(self.context,123,'Уникальный вопрос для перезапуска','Ответ','bot',learn_on_like=True)
+        pending, answers = bot.STATE_STORE.load()
+        key=next(iter(answers))
+        with patch.object(bot,'PENDING',pending),patch.object(bot,'ANSWERS',answers):
+            await bot.callback(self.update(action='up:'+key),self.context)
+        pending, answers = bot.STATE_STORE.load()
+        self.assertTrue(answers[key]['voted'])
+        with patch.object(bot,'PENDING',pending),patch.object(bot,'ANSWERS',answers):
+            await bot.callback(self.update(action='up:'+key),self.context)
+        self.assertEqual(bot.STATS['bot_up'],1)
+
+    async def test_timeout_is_counted_in_report(self):
+        from audit import summarize
+        with patch.dict(bot.os.environ,{'GIGACHAT_CREDENTIALS':'test'}),patch.object(
+                bot.AI_CLIENT,'answer',new=AsyncMock(side_effect=TimeoutError)):
+            await bot.message(self.update('Новый вопрос об условиях приёма'),self.context)
+        self.assertEqual(summarize(bot.JOURNAL.path)['ai_errors'],1)
+
+    async def test_personal_data_never_reaches_operator_or_ai(self):
+        with patch.object(bot.AI_CLIENT,'answer',new=AsyncMock()) as ai:
+            await bot.message(self.update('Иванов Иван Иванович, какие условия приёма?'),self.context)
+        ai.assert_not_awaited()
+        self.assertFalse(bot.PENDING)
+        self.assertTrue(all(c.args[0]==123 for c in self.context.bot.send_message.call_args_list))
+
+    async def test_ai_personal_data_answer_is_not_delivered(self):
+        with patch.dict(bot.os.environ,{'GIGACHAT_CREDENTIALS':'test'}),patch.object(
+                bot.AI_CLIENT,'answer',new=AsyncMock(return_value=('Иванов Иван Иванович',['https://bmstu.ru']))):
+            await bot.message(self.update('Новый вопрос о программах обучения'),self.context)
+        self.assertFalse(bot.ANSWERS)
+        self.assertTrue(bot.PENDING)
+        self.assertFalse(any('Иванов Иван Иванович' in c.args[1] for c in self.context.bot.send_message.call_args_list))

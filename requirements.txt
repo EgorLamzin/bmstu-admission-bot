@@ -4,3 +4,5 @@ httpx[socks]>=0.28,<0.29
 beautifulsoup4>=4.12,<5
 truststore>=0.10,<1
 pypdf>=5,<7
+
+cryptography>=43,<47

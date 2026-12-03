@@ -66,6 +66,8 @@ class Data:
 
     def learn(self, question, answer):
         """Reload before updating; atomically replace CSV, then refresh memory."""
+        if has_personal_data(question) or has_personal_data(answer):
+            raise ValueError('Персональные данные нельзя сохранять в базе знаний')
         path = self.root / 'knowledge.csv'
         with path.open(encoding='utf-8-sig', newline='') as f:
             reader = csv.DictReader(f)
@@ -124,10 +126,5 @@ class Data:
 from audit import Journal, verify, digest
 
 
-def blocked(text):
-    """Reject links and common personal-data patterns before forwarding text."""
-    return bool(re.search(
-        r'https?://|www\.|t\.me/|[\w.+-]+@[\w.-]+|(?<!\w)@\w+|'
-        r'(?:\+?\d[\s()\-]*){10,}|'
-        r'\b(?:меня зовут|моя фамилия|мой адрес|мой паспорт|мой снилс)\b',
-        text, re.I))
+# Re-export keeps callers of core.blocked compatible.
+from privacy import blocked, has_personal_data

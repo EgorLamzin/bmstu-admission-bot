@@ -21,7 +21,7 @@ from bs4 import BeautifulSoup
 from core import normalized
 from routing import recommendation_query, recommendation_terms
 
-SEARCH_TIMEOUT = 20.0
+SEARCH_TIMEOUT = 12.0
 
 
 def tls_context():

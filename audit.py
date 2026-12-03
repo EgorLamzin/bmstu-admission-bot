@@ -142,7 +142,7 @@ def summarize(path):
         results['answered'] += answered
         results['handed'] += handed
         results['rejected'] += rejected
-        results['ai_errors'] += any(e.startswith('ai_error_') for e in events)
+        results['ai_errors'] += any(e.startswith('ai_error_') or e in {'ai_search_timeout', 'ai_unavailable'} for e in events)
         results['delivery_failed'] += bool(events & {'operator_delivery_failed', 'handoff_unavailable'})
         results['unfinished'] += not (answered or handed or rejected)
     return dict(counts, **results, total=sum(counts.values()), legacy_events=legacy_events)

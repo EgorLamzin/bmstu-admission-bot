@@ -11,3 +11,10 @@ runtime/
 .vscode/
 .DS_Store
 Thumbs.db
+
+# Source packages and local backups
+dist/
+*.rar
+*.zip
+*.key
+*.enc
