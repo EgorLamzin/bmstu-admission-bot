@@ -1,4 +1,3 @@
-"""Verify the journal and export anonymized event/transition CSV plus analysis."""
 import argparse
 import csv
 from collections import defaultdict
@@ -8,7 +7,7 @@ from audit import records
 
 
 def analyze(source, output):
-    rows = list(records(source))  # No output until the whole hash chain passes.
+    rows = list(records(source))
     output = Path(output); output.mkdir(parents=True, exist_ok=True)
     cases, previous, transitions, events = {}, {}, [], []
     for row in rows:
@@ -33,7 +32,6 @@ def analyze(source, output):
         with (output/filename).open('w',encoding='utf-8-sig',newline='') as f:
             writer=csv.DictWriter(f,fieldnames=fields);writer.writeheader();writer.writerows(data)
     longest=max(transitions,key=lambda r:r['seconds'],default=None)
-    # Distinguish machine work from waiting for a human or a rating.
     elapsed_ai=[]; started={}
     for event in events:
         if event['activity']=='ai_search_started': started[event['case_id']]=event['timestamp']

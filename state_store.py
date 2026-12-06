@@ -1,4 +1,3 @@
-"""Local encrypted state. Never commit the state or its key; no pickle loading."""
 import json
 import os
 import tempfile
@@ -32,7 +31,6 @@ class StateStore:
         if not self.key_path.exists():
             if self.path.exists():
                 raise ValueError('Ключ состояния потерян. Восстановите его из резервной копии.')
-            # Exclusive create prevents accidentally replacing another process's key.
             fd = os.open(self.key_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
             with os.fdopen(fd, 'wb') as stream:
                 stream.write(Fernet.generate_key())

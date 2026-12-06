@@ -1,4 +1,3 @@
-"""Append-only SHA-256 journal. No message bodies or identities."""
 import csv
 import hashlib
 import json
@@ -43,7 +42,6 @@ def records(path):
                     if stamp.tzinfo is None: raise ValueError('timestamp lacks timezone')
                     link = row['prev_hash']
                 else:
-                    # Read old journals without rewriting their hashes.
                     if set(row) != {'case_id','time','category','previous_hash'}:
                         raise ValueError('incorrect legacy fields')
                     link = row['previous_hash']
@@ -80,7 +78,6 @@ class Journal:
     def record(self, activity):
         if not isinstance(activity, str) or not activity:
             raise ValueError('activity must be nonempty')
-        # Fail closed if another process or manual edit changed file length.
         size = self.path.stat().st_size if self.path.exists() else 0
         if size != self._size: raise ValueError('Журнал изменён во время работы; остановите и проверьте его')
         row = {'version':3, 'category':CURRENT_CATEGORY.get(), 'sequence':self.count+1, 'case_id':self.case_id,
@@ -98,7 +95,6 @@ class Journal:
 
 
 def export_csv(path, destination):
-    # Verify everything before writing the export; do not export a broken chain.
     if Path(path).resolve() == Path(destination).resolve():
         raise ValueError('CSV не должен перезаписывать журнал')
     checked = list(records(path))
@@ -133,7 +129,7 @@ def summarize(path):
     results = dict.fromkeys(('answered', 'handed', 'rejected', 'ai_errors', 'delivery_failed', 'unfinished'), 0)
     for case in cases.values():
         if case['category'] is None:
-            continue  # Prompts, navigation, commands and foreign rating presses.
+            continue
         counts[case['category']] += 1
         events = case['events']
         answered = bool(events & {'answer_delivered_bot', 'answer_delivered_operator', 'template_answers', 'complaint_answers'})

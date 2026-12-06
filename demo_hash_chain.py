@@ -1,4 +1,3 @@
-"""Safe demonstration on temporary files; the real journal is never changed."""
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from audit import Journal, CURRENT_CASE, verify

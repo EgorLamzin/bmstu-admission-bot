@@ -1,4 +1,3 @@
-"""Conservative shortcuts for broad FAQs, not individual eligibility."""
 import re
 from core import normalized
 

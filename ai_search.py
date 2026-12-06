@@ -1,4 +1,3 @@
-"""GigaChat with bounded retrieval of public BMSTU pages; no user IDs sent."""
 import asyncio
 import copy
 import hashlib
@@ -25,10 +24,6 @@ SEARCH_TIMEOUT = 12.0
 
 
 def parse_model_json(text):
-    """Accept one JSON object, optionally fenced or preceded by an explanation.
-
-    Never repair quotes or invent missing fields: malformed output is retried.
-    """
     if not isinstance(text, str):
         raise ValueError('model_content_not_text')
     text = text.strip().lstrip('\ufeff')
@@ -43,7 +38,6 @@ def parse_model_json(text):
             value, end = json.JSONDecoder().raw_decode(text, start)
         except json.JSONDecodeError:
             raise ValueError('model_json_invalid') from None
-        # Do not silently select one object from multiple answers.
         if any(c in text[end:] for c in '{}[]'):
             raise ValueError('model_json_ambiguous')
     if not isinstance(value, dict):
@@ -66,13 +60,11 @@ def official(url):
 
 
 def program_match(query, programs):
-    """Order-insensitive typo matching, only against names returned by the site."""
     items = {p['url'].replace('https://mirror.bmstu.ru', 'https://bmstu.ru', 1): p for p in programs}
     exact = [p for p in items.values()
              if normalized(query) in (normalized(p['name']), normalized(p['code']))]
     if len(exact) == 1:
         return exact[0]
-    # Numeric codes must never be corrected to a neighbouring program.
     if re.search(r'\d', query):
         return None
     def words(text):
@@ -83,7 +75,6 @@ def program_match(query, programs):
     scored = []
     for p in items.values():
         target = words(p['name'])
-        # Do not treat a missing subject as a typo (e.g. just "информатика").
         if len(needle) != len(target):
             continue
         score = SequenceMatcher(None, ' '.join(needle), ' '.join(target)).ratio()
@@ -111,7 +102,6 @@ def compact_program(value):
 
 
 def resolve_citations(values, sources):
-    """Accept only known IDs or exact URLs of pages actually retrieved."""
     if not isinstance(values, list) or not values:
         return None
     known = {source['id'] for source in sources}
@@ -247,7 +237,6 @@ class AI:
             soup = BeautifulSoup(raw, 'html.parser')
             links = {urljoin(url, a['href']): a.get_text(' ', strip=True)[:120]
                      for a in soup.select('a[href]') if official(urljoin(url, a['href']))}
-            # Download buttons alone lose course/year context. Preserve headings.
             for a in soup.select('a[href]'):
                 target = urljoin(url, a['href'])
                 if target not in links: continue
@@ -261,7 +250,6 @@ class AI:
             card = None
             if node:
                 state = json.loads(node.string)['props']['initialState']
-                # Only relevant slices; avoid menus and staff/contact records.
                 path = urlsplit(url).path.rstrip('/')
                 if path == '/faculties-and-branches': keys = ('facultiesAndBranches',)
                 elif path.startswith('/faculty/'): keys = ('facultyDetails',)
@@ -304,7 +292,7 @@ class AI:
                                 if re.fullmatch(r'[А-ЯЁ]+\d+', str(x.get('code', ''))) or re.match(r'^[А-ЯЁ]+\d+ ', str(x.get('title', ''))):
                                     links[urljoin(url, '/chair/' + slug)] = str(x.get('title', ''))
                             return result
-                        cleaned = clean(value)  # Discover links before reducing the model context.
+                        cleaned = clean(value)
                         content += json.dumps(card if card is not None else cleaned, ensure_ascii=False) + '\n'
             if not content:
                 for n in soup(['script', 'style', 'nav', 'footer', 'header']): n.decompose()
@@ -316,7 +304,6 @@ class AI:
         raise ValueError('redirect limit')
 
     async def answer(self, question, records, prompt):
-        # Per-request diagnostics and deadlines; bounded page/answer caches shared.
         worker = copy.copy(self)
         worker.trace = []
         worker.deadline = time.monotonic() + SEARCH_TIMEOUT
@@ -331,7 +318,6 @@ class AI:
     async def _bounded_answer(self, question, records, prompt):
         if not os.getenv('GIGACHAT_CREDENTIALS'):
             return None
-        # Invalidate answers when the knowledge base changes. Cache contains no chat IDs.
         digest = hashlib.sha256(json.dumps([question, records, prompt,
             os.getenv('GIGACHAT_MODEL'), self.style_prompt, self.recommendation_prompt], ensure_ascii=False).encode()).hexdigest()
         cached = self.answers.get(digest)
@@ -383,7 +369,6 @@ class AI:
             elif curriculum:
                 query = ''
             elif is_program:
-                # Matching official names does not require an LLM planning round.
                 query = original_query
             else:
                 plan = await self.chat(client,
@@ -417,7 +402,6 @@ class AI:
                     started = time.monotonic()
                     try:
                         if recommend:
-                            # A slow catalog/card must not consume the whole answer budget.
                             budget = min(7.0, max(0.1, self.deadline - time.monotonic() - 6.0))
                             result = await asyncio.wait_for(self.page(client, u), timeout=budget)
                         else:
@@ -441,7 +425,6 @@ class AI:
                 programs = [item for p in pages for item in p.get('programs', [])]
                 selected = program_match(original_query, programs)
                 if recommend and step == 0:
-                    # Rank by all interests, not the first catalog's order.
                     interests = recommendation_terms(question)
                     ranked = sorted(programs, key=lambda p: sum(
                         term in normalized(p['name']) for term in interests), reverse=True)
@@ -450,8 +433,6 @@ class AI:
                     if not urls: break
                     continue
                 if step == 0 and is_program and not selected and not re.search(r'\d', original_query):
-                    # Server search may require literal spelling. Short stems retrieve
-                    # candidates; full names are then compared locally, conservatively.
                     terms = list(dict.fromkeys(w[:5] for w in normalized(original_query).split() if len(w) >= 5))[:3]
                     extra_urls = [u for w in terms
                                   if (u := 'https://bmstu.ru/bachelor/majors?search=' + quote(w)) not in visited]
@@ -469,7 +450,7 @@ class AI:
                     urls = [selected['url']]
                     continue
                 if time.monotonic() + 6 >= self.deadline:
-                    break  # Reserve time for the final answer.
+                    break
                 choice = await self.chat(client,
                     'Выбери до двух ссылок для ответа на вопрос из переданных links. '
                     'Для общего описания нужна карточка программы. Для часов, семестра и нагрузки '
@@ -490,7 +471,6 @@ class AI:
                     self.reason = 'recommendation_sources_missing'
                     return None
             if describing:
-                # Catalogs and other programs are irrelevant once the card is loaded.
                 pages = [p for p in pages if p.get('has_description')]
             sources = [{'id': str(i), 'url': p['url'], 'text': p['text']} for i, p in enumerate(pages)]
             fallback = self.program_fallback(pages) if describing else None
@@ -521,8 +501,6 @@ class AI:
                 if ids is None:
                     self.reason = 'invalid_citations'
                     self.trace.append({'stage': 'citations', 'status': 'invalid', 'attempt': attempt + 1})
-                    # Regenerate from the same retrieved evidence, not by attaching
-                    # arbitrary citations to the previous unsupported answer.
                     continue
                 if describing and not any(pages[int(i)].get('has_description') for i in ids):
                     return fallback

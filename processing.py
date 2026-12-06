@@ -1,4 +1,3 @@
-"""Different chats run concurrently; each chat keeps its update order."""
 import asyncio
 from telegram.ext import BaseUpdateProcessor
 

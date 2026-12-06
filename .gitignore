@@ -5,7 +5,8 @@ venv/
 .env
 .env.*
 !.env.example
-runtime/
+runtime/*
+!runtime/actions.jsonl
 .pytest_cache/
 .idea/
 .vscode/

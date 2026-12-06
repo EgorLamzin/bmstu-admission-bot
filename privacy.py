@@ -1,4 +1,3 @@
-"""Conservative local filters; not a guarantee of universal PII recognition."""
 import re
 import unicodedata
 
@@ -24,7 +23,6 @@ def has_personal_data(text):
                  r'проживаю|живу\s+(?:по\s+адресу|на\s+улице)|адрес\s*:|'
                  r'паспорт\s*(?:№|номер|:)|снилс\s*[:№])', text, re.I):
         return True
-    # Full name with a patronymic, also in lowercase. Avoid treating program titles as names.
     if re.search(r'\b[а-яё-]{2,}\s+[а-яё-]{2,}\s+[а-яё-]*(?:ович|евич|овна|евна|ична)\b', text, re.I):
         return True
     if re.search(r'\b[А-ЯЁ][а-яё-]+(?:ов|ев|ин|ова|ева|ина|ский|ская)\s+[А-ЯЁ][а-яё-]+\b', text):

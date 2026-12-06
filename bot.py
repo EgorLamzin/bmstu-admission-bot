@@ -1,4 +1,3 @@
-"""First runnable stage: menus, CSV answers, operator and action journal."""
 import asyncio
 import json
 import os
@@ -46,7 +45,6 @@ MENU = [
 
 
 def audited(kind):
-    """Bind one anonymous case to a whole handler, restoring nested contexts."""
     def decorate(handler):
         @wraps(handler)
         async def wrapped(update, context):
@@ -112,7 +110,6 @@ def count(key):
 
 
 def visit(user_id):
-    # Persistent pseudonyms allow counting repeat visitors without raw Telegram IDs.
     salt = STATS.setdefault('_salt', secrets.token_hex(32))
     key = hmac.new(salt.encode(), str(user_id).encode(), hashlib.sha256).hexdigest()
     visitors = STATS.setdefault('_visitors', [])
@@ -146,7 +143,6 @@ def nav(back='menu'):
 
 
 async def send(context, chat_id, text, keyboard=None):
-    # Splitting by UTF-16 code units keeps even emoji-heavy text below Telegram limits.
     chunks, chunk, length = [], '', 0
     for char in text:
         size = len(char.encode('utf-16-le')) // 2
@@ -247,7 +243,7 @@ async def handoff(context, chat, question, complaint=False, back=None):
     PENDING[key] = {'case_id': JOURNAL.case_id, 'category': CURRENT_CATEGORY.get(),
                     'chat': chat, 'question': question, 'complaint': complaint, 'back': back,
                     'operator_messages': [], 'delivered': False}
-    save_state()  # Ticket exists before the operator can receive it.
+    save_state()
     try:
         sent = await send(context, OPERATOR,
             DATA.text(39, kind='Жалоба' if complaint else 'Вопрос', ticket=key, question=question))
@@ -288,7 +284,7 @@ async def reply(update, context):
     if not text.strip():
         await update.message.reply_text(DATA.text(42))
         return
-    # Preserve official URLs in answers; reject common personal-data patterns.
+    
     without_urls = re.sub(r'https?://[^\s]+', '', text)
     if blocked(without_urls):
         await update.message.reply_text(DATA.text(43))
@@ -367,8 +363,6 @@ async def callback(update, context):
             return
         if kind == 'up' and item.get('learn_on_like'):
             try:
-                # Preserve an existing curated answer; normalize punctuation/case
-                # for duplicate detection. Semantic guesses must not merge facts.
                 if DATA.exact_answer(item['question']) is None:
                     DATA.learn(item['question'], item['answer'])
                     JOURNAL.record('ai_answer_saved_after_like')
@@ -378,7 +372,6 @@ async def callback(update, context):
                 JOURNAL.record('ai_answer_save_failed')
                 await send(context, chat, DATA.text(61))
                 return
-        # Edit only the clicked answer; keep its navigation buttons.
         await query.edit_message_reply_markup(reply_markup=Markup([nav(item.get('back', answer_back(item['question'])))]))
         item['voted'] = True
         save_state()
@@ -418,7 +411,6 @@ async def ai_or_operator(context, chat, question):
             await reject_off_topic(context, chat)
             return True
         except Exception as exc:
-            # Never log requests, credentials, provider response bodies or user text.
             JOURNAL.record('ai_error_' + type(exc).__name__)
             result = None
         if result and has_personal_data(result[0]):
@@ -440,7 +432,6 @@ async def ai_or_operator(context, chat, question):
 async def message(update, context):
     if update.effective_chat.type != 'private':
         return
-    # Operator replies must be handled before the ordinary input/link filter.
     if update.effective_user.id == OPERATOR and getattr(update.message, 'reply_to_message', None):
         await reply(update, context)
         return
@@ -461,8 +452,6 @@ async def message(update, context):
         return
     JOURNAL.classify(mode if mode in ('complaint', 'operator') else 'bot')
     if mode in ('points', 'program'):
-        # Reuse an explicit learned answer; unrelated facts/scores still do not
-        # replace a program description.
         found = DATA.program_answer(text, mode)
         prefix = 'Проходные баллы по программе: ' if mode == 'points' else 'Информация о программе: '
         question = prefix + text
@@ -471,7 +460,6 @@ async def message(update, context):
             await answer(context, chat, question, found, 'bot')
             count('knowledge_answers')
         else:
-            # Keep the input mode on delivery failure so the user can retry.
             if await ai_or_operator(context, chat, question):
                 context.user_data['mode'] = 'question'
         return
@@ -507,7 +495,6 @@ async def init(app):
 
 
 async def error(update, context):
-    # Do not log Update objects, message text, credentials or chat IDs.
     JOURNAL.record('handler_error_' + type(context.error).__name__)
     if update and update.effective_chat:
         try:

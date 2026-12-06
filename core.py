@@ -1,4 +1,3 @@
-"""CSV data and a tamper-evident action journal. No Telegram dependency."""
 import csv
 import hashlib
 import json
@@ -101,12 +100,10 @@ class Data:
         query = normalized(query)
         if not query:
             return None
-        # Learned answers for contextual questions take precedence.
         prefix = 'Проходные баллы по программе: ' if mode == 'points' else 'Информация о программе: '
         learned = self.exact_answer(prefix + query)
         if learned:
             return learned
-        # Scattered facts and scores do not constitute a program description.
         if mode == 'program':
             return None
         lines = []
@@ -122,9 +119,7 @@ class Data:
         return '\n'.join(dict.fromkeys(lines)) or None
 
 
-# Backwards-compatible imports for scripts and existing tests.
 from audit import Journal, verify, digest
 
 
-# Re-export keeps callers of core.blocked compatible.
 from privacy import blocked, has_personal_data

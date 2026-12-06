@@ -1,4 +1,3 @@
-"""Verify a journal independently; optionally check a previously saved head."""
 import argparse
 import sys
 from pathlib import Path

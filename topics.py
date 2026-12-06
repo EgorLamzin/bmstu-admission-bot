@@ -1,11 +1,9 @@
-"""Fast, conservative rejection of clearly unrelated tasks; no network calls."""
 import re
 from core import normalized
 
 
 def clearly_off_topic(text):
     value = normalized(text)
-    # Asking to do homework/code is different from asking what a program teaches.
     task = re.search(r'\b(напиши|написать|составь|составить|реализуй|реализовать|реши|решить|сгенерируй|исправь|покажи|объясни|расскажи)\b', value)
     subject = re.search(r'\b(алгоритм\w*|бинарн\w*|код|скрипт\w*|задач[уи]|уравнен\w*|интеграл\w*|стих\w*|анекдот\w*|рецепт\w*)\b', value)
     if re.search(r'\bпрограмм[уы]\b.*\b(python|питон\w*|java|javascript|c|с|cpp)\b', value):
