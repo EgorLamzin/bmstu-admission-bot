@@ -114,7 +114,6 @@ def export_csv(path, destination):
 
 
 def summarize(path):
-    """Verify first; count cases, not service events or repeated outcomes."""
     cases = {}
     legacy_events = 0
     for row in records(path):

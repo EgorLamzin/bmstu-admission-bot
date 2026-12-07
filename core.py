@@ -24,7 +24,6 @@ class Data:
             self.records = list(csv.DictReader(f))
 
     def install_templates(self):
-        """Merge new IDs once, preserving every existing row and edited text."""
         additions = self.root / 'templates_additions.csv'
         if not additions.exists():
             return
@@ -64,7 +63,6 @@ class Data:
         return next(iter(matches)) if len(matches) == 1 else None
 
     def learn(self, question, answer):
-        """Reload before updating; atomically replace CSV, then refresh memory."""
         if has_personal_data(question) or has_personal_data(answer):
             raise ValueError('Персональные данные нельзя сохранять в базе знаний')
         path = self.root / 'knowledge.csv'
@@ -96,7 +94,6 @@ class Data:
         self.records = rows
 
     def program_answer(self, query, mode):
-        """Match explicit program names in existing data, never guess codes."""
         query = normalized(query)
         if not query:
             return None
