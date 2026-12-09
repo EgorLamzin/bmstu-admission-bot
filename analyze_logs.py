@@ -1,6 +1,5 @@
 import argparse
 import csv
-from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 from audit import records
@@ -33,8 +32,11 @@ def analyze(source, output):
             writer=csv.DictWriter(f,fieldnames=fields);writer.writeheader();writer.writerows(data)
     longest=max(transitions,key=lambda r:r['seconds'],default=None)
     elapsed_ai=[]; started={}
+    search_starts = 0
     for event in events:
-        if event['activity']=='ai_search_started': started[event['case_id']]=event['timestamp']
+        if event['activity']=='ai_search_started':
+            search_starts += 1
+            started[event['case_id']]=event['timestamp']
         elif event['activity'] in ('ai_search_found','ai_search_no_answer','ai_search_timeout','off_topic_rejected') or event['activity'].startswith('ai_error_'):
             start=started.pop(event['case_id'],None)
             if start:
@@ -49,14 +51,21 @@ def analyze(source, output):
                        'Это длительность между событиями, а не обязательно работа процессора: она может включать ожидание пользователя или оператора.', '']
     if elapsed_ai:
         seconds,case,activity=max(elapsed_ai)
+        average = sum(duration for duration, _, _ in elapsed_ai) / len(elapsed_ai)
         paragraphs += [f'Самый долгий завершённый поиск ИИ: **{seconds:.3f} с**, {case}, результат `{activity}`.',
+                       f'Среднее время поиска ИИ с зарегистрированными началом и концом: **{average:.3f} с**.',
+                       'Среднее включает все зарегистрированные исходы: найденный ответ, отсутствие ответа, отказ по теме, ошибки и таймауты. Поиски без события завершения в среднее не входят.',
                        f'Завершённых поисков с началом и концом: {len(elapsed_ai)}. Более 15 секунд: {sum(s>15 for s,_,_ in elapsed_ai)}.',
+                       '15 секунд — порог сравнения в этом отчёте, а не определённый по журналу таймаут бота.',
                        'Измерение охватывает поиск и генерацию, но не гарантирует доставку сообщения в Telegram.', '']
+    else:
+        paragraphs += ['Нет поисков ИИ с зарегистрированными началом и концом; оценить их длительность по этому журналу нельзя.', '']
+    paragraphs += [f'Зарегистрировано начал поиска ИИ: {search_starts}. Поисков без зарегистрированного завершения: **{search_starts - len(elapsed_ai)}**.',
+                   'Отсутствие завершения в журнале не доказывает зависание: возможны остановка бота или неполный период наблюдения. При повторном начале в том же обращении предыдущий поиск считается оставшимся без завершения.', '']
     paragraphs += ['## Вывод',
-        'Исторический журнал относится к версии до текущего обновления и не доказывает скорость новой версии.',
-        'Для сокращения машинного времени используются кэш, локальные шаблоны, параллельная загрузка источников и общий бюджет поиска 12 секунд.',
-        'После обновления нужно повторить измерение на новых обращениях. Не смешивать ожидание человека со временем поиска ИИ.',
-        'Карта процесса PM4Py не построена: это дополнительная, а не обязательная часть задания.']
+        'Результаты относятся только к событиям переданного журнала. Версия кода и настроенный таймаут поиска из этих записей не определяются.',
+        'Интервалы между событиями могут включать ожидание человека. Длительности поисков ИИ учитываются отдельно, только при наличии начала и конца.',
+        'Для оценки изменений производительности сравнивайте отдельные журналы до и после изменения на сопоставимых запросах.']
     (output/'analysis.md').write_text('\n\n'.join(paragraphs),encoding='utf-8')
     return len(rows)
 
