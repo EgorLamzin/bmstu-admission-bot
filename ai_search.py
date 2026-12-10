@@ -160,7 +160,7 @@ class AI:
             r = await client.post('https://api.giga.chat/v1/chat/completions',
                 headers={'Authorization': 'Bearer ' + self.token},
                 json={'model': os.getenv('GIGACHAT_MODEL', 'GigaChat-3-Ultra'),
-                      'temperature': 0.1, 'max_tokens': 1600,
+                      'temperature': 0.1, 'max_tokens': 2500,
                       'messages': messages})
             if r.status_code == 401 and not auth_retry:
                 auth_retry = True
